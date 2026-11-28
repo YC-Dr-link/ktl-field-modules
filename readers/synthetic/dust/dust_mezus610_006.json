@@ -1,1 +1,1 @@
-{"reader":"dust","item":"span_film","model":"mezus610","screen":"mezus_measuring","values":{},"warnings":["PRE_MEASURE_SCREEN"],"distortions":["reflection","noise"]}
+{"reader":"dust","item":"span_film","model":"mezus610","screen":"mezus_span","values":{"value":"0.876"},"warnings":[],"distortions":["reflection","noise"]}

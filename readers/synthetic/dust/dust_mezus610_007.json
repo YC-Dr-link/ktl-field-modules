@@ -1,1 +1,1 @@
-{"reader":"dust","item":"span_1","model":"mezus610","screen":"mezus_span","values":{"value":"0.887"},"warnings":[],"distortions":[]}
+{"reader":"dust","item":"span_1","model":"mezus610","screen":"mezus_span_running","values":{},"warnings":["PRE_MEASURE_SCREEN"],"distortions":[]}

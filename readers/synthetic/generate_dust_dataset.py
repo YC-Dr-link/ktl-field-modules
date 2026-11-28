@@ -50,20 +50,24 @@ def _bam_screen(title: str, rows: list[tuple[str, str]], keys: tuple[str, ...] =
     return image
 
 
-def _mezus_screen(title: str, lines: list[tuple[str, str]]) -> Image.Image:
-    image = Image.new("RGB", SIZE, (206, 210, 206))
+def _mezus_screen(status: str, rows: list[tuple[str, ...]]) -> Image.Image:
+    """MEZUS-style touch screen: status bar (Stop / Span Test / Running) + date, 'PM Analyzer' side menu,
+    white panel with rows of cells. Korean labels are left out (the default font has no Hangul, and OCR
+    cannot read them on the real screen either)."""
+    image = Image.new("RGB", SIZE, (214, 214, 210))
     draw = ImageDraw.Draw(image)
-    title_font, label_font, value_font = _fonts()
-    draw.rounded_rectangle((168, 74, 632, 526), radius=28, fill=(105, 110, 108), outline=(35, 39, 38), width=5)
-    draw.rectangle((198, 126, 602, 442), fill=(24, 25, 24))
-    draw.rectangle((218, 146, 582, 422), fill=(246, 246, 242))
-    draw.text((232, 160), title, font=title_font, fill=(32, 38, 32))
-    y = 206
-    for kind, text in lines:
-        font = value_font if kind == "value" else label_font
-        draw.text((232, y), text, font=font, fill=(17, 22, 18))
-        y += 62 if kind == "value" else 40
-    draw.text((420, 392), "COUNT 12345", font=label_font, fill=(44, 49, 44))
+    title_font, label_font, _ = _fonts()
+    draw.text((60, 30), "MEZUS 610", font=ImageFont.load_default(size=40), fill=(130, 30, 30))
+    draw.rectangle((40, 110, 760, 560), fill=(40, 44, 48))
+    draw.text((60, 120), status, font=label_font, fill=(240, 240, 240))
+    draw.text((420, 120), "2026-01-02 10:20:30", font=label_font, fill=(240, 240, 240))
+    draw.rectangle((620, 150, 750, 540), fill=(90, 94, 98))
+    draw.text((630, 160), "PM Analyzer", font=label_font, fill=(220, 60, 60))
+    draw.rectangle((56, 150, 610, 540), fill=(246, 246, 242))
+    for row, cells in enumerate(rows):
+        for col, cell in enumerate(cells):
+            x = (80, 230, 330, 450)[col] if len(cells) <= 4 else 70 + col * 76
+            draw.text((x, 170 + row * (44 if len(cells) <= 4 else 30)), cell, font=label_font, fill=(17, 22, 18))
     return image
 
 
@@ -89,11 +93,19 @@ def _bam(index: int, item: str) -> tuple[Image.Image, str, dict[str, str], list[
 
 
 def _mezus(index: int) -> tuple[Image.Image, str, dict[str, str], list[str]]:
-    if index % 4 == 2:
-        lines = [("label", "1. Measure"), ("value", "2."), ("label", "4. Setting")]
-        return _mezus_screen("Running", lines), "mezus_measuring", {}, ["PRE_MEASURE_SCREEN"]
     value = f"0.{810 + index * 11 % 150:03d}"
-    return _mezus_screen("SPAN TEST", [("label", "mg/cm2"), ("value", value)]), "mezus_span", {"value": value}, []
+    zero, span = f"{1100000 + index * 977}", f"{880000 + index * 613}"
+    if index % 5 == 2:     # span test still running: '>>>' on the current step, the list is still 0.000
+        rows = [("1.", "", "DONE"), ("2.", "count", zero), ("3.", "", "DONE"), (">>> 4.", "count", "1718"),
+                ("5.", "mg/cm2", value), ("(", f"{value}, 0.000, 0.000, 0.000, 0.000 )")]
+        return _mezus_screen("Span Test", rows), "mezus_span_running", {}, ["PRE_MEASURE_SCREEN"]
+    if index % 5 == 4:     # data table: hour headers + many numbers (2nd phase) → blank
+        rows = [("", "00h", "01h", "02h", "03h", "04h", "05h")]
+        rows += [(f"{m:02d}", *(f"{(m + h * 3 + index) % 20 / 10:.1f}" for h in range(6))) for m in range(0, 60, 5)]
+        return _mezus_screen("Running", rows), "mezus_table", {}, ["MULTI_VALUE_SCREEN"]
+    rows = [("1.", "", ""), ("2.", "count", zero), ("3.", "", ""), ("4.", "count", span), ("5.", "mg/cm2", value),
+            ("(", f"{value}, 0.{900 + index:03d}, 0.493, 0.{905 + index:03d}, {value} )")]
+    return _mezus_screen("Stop", rows), "mezus_span", {"value": value}, []
 
 
 def _distort(image: Image.Image, index: int, rng: random.Random) -> tuple[Image.Image, list[str]]:
