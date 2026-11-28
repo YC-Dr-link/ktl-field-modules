@@ -20,7 +20,7 @@ pip install -e contract -e "readers[screen]" -e selection pytest
 pytest
 ```
 
-먼지 Reader의 합성 정답셋 정확도는 `python -m ktl_readers.accuracy`로 측정한다.
+먼지 Reader 정확도 · 틀린 값 auto 건수 · 10초 초과는 `python -m ktl_readers.accuracy [사진 폴더]`로 잰다 (기본: 합성 정답셋).
 
 ## 규칙
 
