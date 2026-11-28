@@ -1,1 +1,1 @@
-{"reader":"dust","item":"meas_flow","model":"bam1020","values":{"value":"0.822"},"distortions":["reflection","noise"]}
+{"reader":"dust","item":"blank_2","model":"bam1020","screen":"bam_recall","values":{"value":"-0.007"},"warnings":[],"distortions":["reflection","noise"]}

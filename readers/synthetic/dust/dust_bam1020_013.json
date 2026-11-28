@@ -1,1 +1,1 @@
-{"reader":"dust","item":"env","model":"bam1020","values":{"value":"1.781"},"distortions":[]}
+{"reader":"dust","item":"rep_1","model":"bam1020","screen":"bam_calibration","values":{"value":"0.969"},"warnings":[],"distortions":[]}

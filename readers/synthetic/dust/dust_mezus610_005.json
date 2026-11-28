@@ -1,1 +1,1 @@
-{"reader":"dust","item":"meas_flow","model":"mezus610","values":{"value":"0.738"},"distortions":["blur"]}
+{"reader":"dust","item":"span_2","model":"mezus610","screen":"mezus_span","values":{"value":"0.865"},"warnings":[],"distortions":["blur"]}

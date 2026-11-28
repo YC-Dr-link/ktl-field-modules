@@ -1,1 +1,1 @@
-{"reader":"dust","item":"span_2","model":"mezus610","values":{"value":"2.108"},"distortions":["rotation","blur","noise"]}
+{"reader":"dust","item":"span_film","model":"mezus610","screen":"small","values":{},"warnings":["IMAGE_TOO_SMALL"],"distortions":["rotation","blur","noise"]}

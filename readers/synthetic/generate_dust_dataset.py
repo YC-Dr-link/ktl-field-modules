@@ -2,6 +2,10 @@
 
 Run from the repository root with ``python readers/synthetic/generate_dust_dataset.py``.
 Pillow is only needed when regenerating the committed synthetic samples.
+
+Every value is made up. Each screen carries the label the reader must use (CAL MASS · ABS · Conc · mg/cm2)
+next to distracting numbers (Io/I counts, Cv, AT temperature, menu numbers) so that picking the
+"biggest number" fails. ``values`` is empty when the reader must leave the field blank.
 """
 
 from __future__ import annotations
@@ -15,63 +19,77 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
 OUTPUT = Path(__file__).resolve().parent / "dust"
 COUNT_PER_DEVICE = 15
 SIZE = (800, 600)
-ITEMS = (
-    "span_film",
-    "span_1",
-    "span_2",
-    "mid_film",
-    "linearity",
-    "meas_flow",
-    "rep_1",
-    "rep_2",
-    "rep_3",
-    "blank_1",
-    "blank_2",
-    "blank_3",
-    "env",
-)
+SMALL_SIZE = (480, 360)
+BAM_ITEMS = ("span_1", "span_film", "blank_1", "rep_1", "span_2", "blank_2", "rep_2", "meas_flow",
+             "rep_3", "blank_3", "span_1", "span_film", "rep_1", "blank_1", "span_2")
 
 
-def _fonts() -> tuple[ImageFont.ImageFont, ImageFont.ImageFont, ImageFont.ImageFont]:
-    return (
-        ImageFont.load_default(size=22),
-        ImageFont.load_default(size=17),
-        ImageFont.load_default(size=62),
-    )
+def _fonts():
+    return ImageFont.load_default(size=22), ImageFont.load_default(size=19), ImageFont.load_default(size=40)
 
 
-def _draw_bam(value: str) -> Image.Image:
+def _bam_screen(title: str, rows: list[tuple[str, str]]) -> Image.Image:
     image = Image.new("RGB", SIZE, (218, 222, 216))
     draw = ImageDraw.Draw(image)
     title_font, label_font, value_font = _fonts()
-    draw.rounded_rectangle((142, 70, 658, 530), radius=24, fill=(56, 64, 59), outline=(25, 30, 27), width=5)
-    draw.rectangle((196, 132, 604, 426), fill=(178, 205, 166), outline=(21, 33, 25), width=4)
-    draw.text((220, 148), "CALIBRATION MODE", font=title_font, fill=(23, 38, 27))
-    draw.text((220, 196), "CONC", font=label_font, fill=(30, 45, 31))
-    draw.text((220, 246), value, font=value_font, fill=(16, 34, 20))
-    draw.text((220, 344), "QTot 24.01", font=label_font, fill=(30, 45, 31))
-    for x, label in ((212, "START"), (348, "NEXT"), (484, "EXIT")):
-        draw.rounded_rectangle((x, 452, x + 96, 495), radius=8, fill=(166, 171, 164), outline=(35, 40, 37), width=2)
-        draw.text((x + 15, 466), label, font=label_font, fill=(35, 40, 37))
+    draw.rounded_rectangle((122, 60, 678, 540), radius=24, fill=(56, 64, 59), outline=(25, 30, 27), width=5)
+    draw.rectangle((166, 112, 634, 436), fill=(178, 205, 166), outline=(21, 33, 25), width=4)
+    draw.text((190, 128), title, font=title_font, fill=(23, 38, 27))
+    for row, (label, value) in enumerate(rows):
+        y = 186 + row * 78
+        draw.text((190, y + 12), label, font=label_font, fill=(30, 45, 31))
+        draw.text((350, y), value, font=value_font, fill=(16, 34, 20))
+    for x, label in ((192, "START"), (348, "NEXT"), (504, "EXIT")):
+        draw.rounded_rectangle((x, 458, x + 104, 501), radius=8, fill=(166, 171, 164), outline=(35, 40, 37), width=2)
+        draw.text((x + 18, 470), label, font=label_font, fill=(35, 40, 37))
     return image
 
 
-def _draw_mezus(value: str) -> Image.Image:
+def _mezus_screen(title: str, lines: list[tuple[str, str]]) -> Image.Image:
     image = Image.new("RGB", SIZE, (206, 210, 206))
     draw = ImageDraw.Draw(image)
     title_font, label_font, value_font = _fonts()
     draw.rounded_rectangle((168, 74, 632, 526), radius=28, fill=(105, 110, 108), outline=(35, 39, 38), width=5)
     draw.rectangle((198, 126, 602, 442), fill=(24, 25, 24))
     draw.rectangle((218, 146, 582, 422), fill=(246, 246, 242))
-    draw.text((232, 160), "Running", font=title_font, fill=(32, 38, 32))
-    draw.text((232, 207), "mg/cm2", font=label_font, fill=(50, 55, 50))
-    draw.text((232, 252), value, font=value_font, fill=(17, 22, 18))
-    draw.text((232, 360), "MEZUS 610", font=label_font, fill=(44, 49, 44))
-    draw.text((390, 360), "COUNT 12345", font=label_font, fill=(44, 49, 44))
+    draw.text((232, 160), title, font=title_font, fill=(32, 38, 32))
+    y = 206
+    for kind, text in lines:
+        font = value_font if kind == "value" else label_font
+        draw.text((232, y), text, font=font, fill=(17, 22, 18))
+        y += 62 if kind == "value" else 40
+    draw.text((420, 392), "COUNT 12345", font=label_font, fill=(44, 49, 44))
     return image
 
 
+def _bam(index: int, item: str) -> tuple[Image.Image, str, dict[str, str], list[str]]:
+    if index == 1:
+        return _bam_screen("CALIBRATION MODE", [("CAL MASS", "0.000"), ("Io", "648185")]), "bam_calibration", \
+            {"value": "0.000"}, ["PRE_MEASURE_SCREEN"]
+    if item.startswith(("span_1", "span_2", "rep_")):
+        value = f"0.{800 + index * 13 % 190:03d}"
+        rows = [("CAL MASS", value), ("Io", f"{600000 + index * 7919}"), ("I", f"{480000 + index * 3571}")]
+        return _bam_screen("CALIBRATION MODE", rows), "bam_calibration", {"value": value}, []
+    if item == "span_film":
+        value = f"0.{850 + index % 40:03d}"
+        return _bam_screen("CALIBRATE SETUP", [("ABS", value), ("Cv", "1.004")]), "bam_setup", {"value": value}, []
+    if item.startswith("blank_"):
+        value = f"-0.00{index % 9 + 1}"
+        rows = [("Conc", value), ("AT", f"24.{index % 10}"), ("BP", "760")]
+        return _bam_screen("Data Recall", rows), "bam_recall", {"value": value}, []
+    return _bam_screen("FLOW RATE", [("Qtot", "16.7"), ("AT", "24.6")]), "unknown", {}, ["UNKNOWN_SCREEN"]
+
+
+def _mezus(index: int) -> tuple[Image.Image, str, dict[str, str], list[str]]:
+    if index % 4 == 2:
+        lines = [("label", "1. Measure"), ("value", "2."), ("label", "4. Setting")]
+        return _mezus_screen("Running", lines), "mezus_measuring", {}, ["PRE_MEASURE_SCREEN"]
+    value = f"0.{810 + index * 11 % 150:03d}"
+    return _mezus_screen("SPAN TEST", [("label", "mg/cm2"), ("value", value)]), "mezus_span", {"value": value}, []
+
+
 def _distort(image: Image.Image, index: int, rng: random.Random) -> tuple[Image.Image, list[str]]:
+    size = image.size
     applied: list[str] = []
     if index % 7 in (1, 2):
         image = image.rotate(rng.choice((-2, -1, 1, 2)), resample=Image.Resampling.BICUBIC, fillcolor=(216, 219, 214))
@@ -83,9 +101,8 @@ def _distort(image: Image.Image, index: int, rng: random.Random) -> tuple[Image.
         image = ImageEnhance.Contrast(image).enhance(0.9)
         applied.append("low_contrast")
     if index % 6 == 0:
-        overlay = Image.new("RGBA", SIZE, (255, 255, 255, 0))
-        draw = ImageDraw.Draw(overlay)
-        draw.polygon(((470, 120), (590, 120), (430, 420), (335, 420)), fill=(255, 255, 255, 36))
+        overlay = Image.new("RGBA", size, (255, 255, 255, 0))
+        ImageDraw.Draw(overlay).polygon(((470, 120), (590, 120), (430, 420), (335, 420)), fill=(255, 255, 255, 36))
         image = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
         applied.append("reflection")
     if index % 3 == 0:
@@ -100,26 +117,22 @@ def _distort(image: Image.Image, index: int, rng: random.Random) -> tuple[Image.
 
 def generate() -> None:
     OUTPUT.mkdir(exist_ok=True)
+    for old in OUTPUT.glob("dust_*"):
+        old.unlink()
     for model_index, model in enumerate(("bam1020", "mezus610")):
         for index in range(1, COUNT_PER_DEVICE + 1):
-            seed = 2026110600 + model_index * 100 + index
-            rng = random.Random(seed)
-            raw_value = "0.000" if index == 1 else f"{(index * 137 + model_index * 53) % 9999 / 1000:.3f}"
-            image = _draw_bam(raw_value) if model == "bam1020" else _draw_mezus(raw_value)
+            rng = random.Random(2026110600 + model_index * 100 + index)
+            item = BAM_ITEMS[index - 1] if model == "bam1020" else ("span_film", "span_1", "span_2")[index % 3]
+            image, screen, values, warnings = _bam(index, item) if model == "bam1020" else _mezus(index)
             image, distortions = _distort(image, index, rng)
+            if index == COUNT_PER_DEVICE:      # too small to read → blank
+                image, screen, values, warnings = image.resize(SMALL_SIZE), "small", {}, ["IMAGE_TOO_SMALL"]
             stem = f"dust_{model}_{index:03d}"
             image.save(OUTPUT / f"{stem}.jpg", format="JPEG", quality=94, optimize=True)
-            answer = {
-                "reader": "dust",
-                "item": ITEMS[(index + model_index - 1) % len(ITEMS)],
-                "model": model,
-                "values": {"value": raw_value},
-                "distortions": distortions,
-            }
+            answer = {"reader": "dust", "item": item, "model": model, "screen": screen, "values": values,
+                      "warnings": warnings, "distortions": distortions}
             (OUTPUT / f"{stem}.json").write_text(
-                json.dumps(answer, ensure_ascii=True, separators=(",", ":")) + "\n",
-                encoding="utf-8",
-            )
+                json.dumps(answer, ensure_ascii=True, separators=(",", ":")) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

@@ -1,1 +1,1 @@
-{"reader":"dust","item":"mid_film","model":"bam1020","values":{"value":"0.548"},"distortions":["low_contrast"]}
+{"reader":"dust","item":"rep_1","model":"bam1020","screen":"bam_calibration","values":{"value":"0.852"},"warnings":[],"distortions":["low_contrast"]}
