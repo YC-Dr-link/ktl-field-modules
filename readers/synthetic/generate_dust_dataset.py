@@ -28,20 +28,25 @@ def _fonts():
     return ImageFont.load_default(size=22), ImageFont.load_default(size=19), ImageFont.load_default(size=40)
 
 
-def _bam_screen(title: str, rows: list[tuple[str, str]]) -> Image.Image:
+def _bam_screen(title: str, rows: list[tuple[str, str]], keys: tuple[str, ...] = ("START", "STOP", "EXIT")) -> Image.Image:
+    """BAM-style LCD: title, 'LABEL:  value unit' rows on one line, soft keys at the bottom of the screen,
+    and the body buttons ('Data Recall' …) below the screen — those must not decide the screen type."""
     image = Image.new("RGB", SIZE, (218, 222, 216))
     draw = ImageDraw.Draw(image)
-    title_font, label_font, value_font = _fonts()
-    draw.rounded_rectangle((122, 60, 678, 540), radius=24, fill=(56, 64, 59), outline=(25, 30, 27), width=5)
-    draw.rectangle((166, 112, 634, 436), fill=(178, 205, 166), outline=(21, 33, 25), width=4)
-    draw.text((190, 128), title, font=title_font, fill=(23, 38, 27))
+    title_font, label_font, _ = _fonts()
+    row_font = ImageFont.load_default(size=26)
+    draw.rounded_rectangle((92, 40, 708, 580), radius=24, fill=(150, 156, 152), outline=(25, 30, 27), width=5)
+    draw.rectangle((126, 82, 674, 392), fill=(120, 214, 208), outline=(21, 33, 25), width=4)
+    draw.text((300, 98), title, font=title_font, fill=(30, 50, 120))
     for row, (label, value) in enumerate(rows):
-        y = 186 + row * 78
-        draw.text((190, y + 12), label, font=label_font, fill=(30, 45, 31))
-        draw.text((350, y), value, font=value_font, fill=(16, 34, 20))
-    for x, label in ((192, "START"), (348, "NEXT"), (504, "EXIT")):
-        draw.rounded_rectangle((x, 458, x + 104, 501), radius=8, fill=(166, 171, 164), outline=(35, 40, 37), width=2)
-        draw.text((x + 18, 470), label, font=label_font, fill=(35, 40, 37))
+        y = 148 + row * 48
+        draw.text((146, y), label, font=row_font, fill=(30, 50, 120))
+        draw.text((380, y), value, font=row_font, fill=(30, 50, 120))
+    for x, key in zip((146, 296, 446, 576), keys):
+        draw.text((x, 352), key, font=label_font, fill=(30, 50, 120))
+    for x, button in ((150, "Current"), (290, "Average"), (430, "Data Recall")):
+        draw.rounded_rectangle((x, 470, x + 120, 530), radius=6, fill=(236, 236, 232), outline=(35, 40, 37), width=2)
+        draw.text((x + 10, 490), button, font=label_font, fill=(35, 40, 37))
     return image
 
 
@@ -63,21 +68,24 @@ def _mezus_screen(title: str, lines: list[tuple[str, str]]) -> Image.Image:
 
 
 def _bam(index: int, item: str) -> tuple[Image.Image, str, dict[str, str], list[str]]:
+    counts = [("COUNT (Io):", f"{600000 + index * 7919}"), ("COUNT (I):", f"{480000 + index * 3571}")]
     if index == 1:
-        return _bam_screen("CALIBRATION MODE", [("CAL MASS", "0.000"), ("Io", "648185")]), "bam_calibration", \
-            {"value": "0.000"}, ["PRE_MEASURE_SCREEN"]
+        rows = [*counts, ("CAL MASS m:", "0.000 mg/cm2")]
+        return _bam_screen("CALIBRATION MODE", rows), "bam_calibration", {"value": "0.000"}, ["PRE_MEASURE_SCREEN"]
     if item.startswith(("span_1", "span_2", "rep_")):
         value = f"0.{800 + index * 13 % 190:03d}"
-        rows = [("CAL MASS", value), ("Io", f"{600000 + index * 7919}"), ("I", f"{480000 + index * 3571}")]
+        rows = [*counts, ("CAL MASS m:", f"{value} mg/cm2")]
         return _bam_screen("CALIBRATION MODE", rows), "bam_calibration", {"value": value}, []
     if item == "span_film":
         value = f"0.{850 + index % 40:03d}"
-        return _bam_screen("CALIBRATE SETUP", [("ABS", value), ("Cv", "1.004")]), "bam_setup", {"value": value}, []
+        rows = [("SPAN CHECK:", "4 HR"), ("Cv:", "1.004"), ("ABS:", value), ("K:", "0.898")]
+        return _bam_screen("CALIBRATE SETUP", rows, ("SAVE", "", "", "EXIT")), "bam_setup", {"value": value}, []
     if item.startswith("blank_"):
         value = f"-0.00{index % 9 + 1}"
-        rows = [("Conc", value), ("AT", f"24.{index % 10}"), ("BP", "760")]
-        return _bam_screen("Data Recall", rows), "bam_recall", {"value": value}, []
-    return _bam_screen("FLOW RATE", [("Qtot", "16.7"), ("AT", "24.6")]), "unknown", {}, ["UNKNOWN_SCREEN"]
+        rows = [("26/01/02", f"0{index % 3}:00"), (f"Conc {value}", "mg/m3  Qtot 0.700"), ("6 AT", f"24.{index % 10} C")]
+        return _bam_screen("", rows, ("NEXT", "PREV", "SELECT DAY", "EXIT")), "bam_recall", {"value": value}, []
+    rows = [("FLOW RATE:", "16.7"), ("AT:", "24.6")]
+    return _bam_screen("OPERATE", rows, ("", "", "", "EXIT")), "unknown", {}, ["UNKNOWN_SCREEN"]
 
 
 def _mezus(index: int) -> tuple[Image.Image, str, dict[str, str], list[str]]:
