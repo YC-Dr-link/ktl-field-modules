@@ -40,7 +40,7 @@ _ITEM_LABELS = {
 class _Screen:
     id: str
     title: str                         # 경고 문장에 쓰는 화면 이름
-    match: tuple[str, ...]             # 이 글자(소문자 · 띄어쓰기 없음) 중 하나가 있으면 이 화면
+    match: tuple[str, ...]             # 이 글자(소문자 · 띄어쓰기 없음) 중 하나가 있으면 이 화면. "a+b" = a와 b가 다 있으면
     kind: str = "value"                # value: 라벨 옆 값 하나 · measuring: 측정 중 · multi: 값 목록(2차)
     labels: tuple[str, ...] = ()       # 값 칸 이름 정규식 (글자 앞부분이 맞으면 라벨. OCR이 CAL→CAC·CHL로 읽기도 함)
     label: str = ""                    # Value에 붙일 칸 표시 이름
@@ -66,11 +66,17 @@ _SCREENS: tuple[_Screen, ...] = (
     _Screen("bam_recall", "Data Recall", ("selectday",), labels=(r"conc",), label="Conc",
             unit="mg/m³", pattern=r"^[+-]?\d\.\d{3}$", value_range=(-0.1, 0.1),
             items=frozenset({"blank_1", "blank_2", "blank_3"})),
-    # TODO(확인 필요): MEZUS 화면 글자는 devices.PROFILES의 mezus610(spantest · mg/cm2 · running)만 근거. 실제 라벨 확인 필요.
-    _Screen("mezus_span", "MEZUS 기준점 시험", ("spantest", "기준점시험"), labels=(r"m[g9]/cm[2²]",),
-            label="mg/cm²", unit="mg/cm²", pattern=r"^\d\.\d{3}$", value_range=(0.3, 1.5),
-            sides=("below", "left", "right"), reread_row=False),
-    _Screen("mezus_table", "MEZUS 표보기", ("표보기", "tableview"), kind="multi"),
+    # MEZUS (견본 3장 기준): OCR이 한글 화면 글자(기준점 시험 · 필름밀도 · 표보기)를 못 읽으므로 영문 · 숫자로 판별한다.
+    #   표보기: 시간 머리글 00h 01h 02h … (상태줄은 Running이어도 측정 중 화면이 아님)
+    #   기준점 시험 진행 중: 상태줄 'Span Test' · 진행 표시 '>>>' (5회 목록이 0.000으로 참) → 빈칸 + 경고
+    #   기준점 시험 끝: 'PM Analyzer'(화면 오른쪽 메뉴 제목) + 'mg/cm2' 줄 → 그 줄 오른쪽 값(필름밀도)
+    # TODO(확인 필요): 필름밀도 5회 목록 중 기록부에 무엇을 쓰는지(화면 대표값 · 평균 · 각 회) 담당자 확인. 지금은 화면 대표값 하나.
+    _Screen("mezus_table", "MEZUS 표보기", ("표보기", "tableview", "00h+01h+02h"), kind="multi"),
+    _Screen("mezus_span_running", "MEZUS 기준점 시험(진행 중)", ("spantest", ">>>"), kind="measuring"),
+    _Screen("mezus_span", "MEZUS 기준점 시험", ("기준점시험", "pmanalyzer+mg/cm2", "mezus+mg/cm2"),
+            labels=(r"m[g9]/c?m?[2²]",), label="필름밀도", unit="mg/cm²", pattern=r"^\d\.\d{3}$",
+            value_range=(0.3, 1.5), sides=("right",), reread_row=False),
+    # TODO(확인 필요): 'Running'만 보이는 다른 MEZUS 화면(상태 등)은 견본에 없다. 지금은 측정 중으로 보고 빈칸.
     _Screen("mezus_measuring", "MEZUS 측정 중", ("running", "측정중"), kind="measuring"),
 )
 
@@ -122,7 +128,7 @@ def _is_value_box(box: _Box) -> bool:
 
 def _classify(boxes: list[_Box]) -> _Screen | None:
     joined = "".join(_norm(b.text) for b in boxes)
-    return next((s for s in _SCREENS if any(m in joined for m in s.match)), None)
+    return next((s for s in _SCREENS if any(all(p in joined for p in m.split("+")) for m in s.match)), None)
 
 
 def _label_remainder(box: _Box, screen: _Screen) -> str | None:

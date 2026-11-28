@@ -51,9 +51,23 @@ def test_label_value_on_same_row_beats_bigger_counts():
 def test_label_value_inline_and_below():
     inline = dust._pick([box("Conc -0.003 mg/m3", 0, 0)], screen("bam_recall"))
     assert inline.value == "-0.003"
-    below = dust._pick([box("mg/cm2", 0, 0), box("0.865", 0, 40, h=50), box("COUNT 12345", 200, 160)],
-                       screen("mezus_span"))
-    assert below.value == "0.865"
+    below = dust._pick([box("Conc", 0, 0, w=60), box("-0.002", 0, 40)], screen("bam_recall"))
+    assert below.value == "-0.002"
+
+
+def test_mezus_screens():
+    finished = [box("Stop", 0, 0), box("PM Analyzer", 500, 0), box("count", 300, 100), box("1135964", 420, 100),
+                box("mg/cm2", 300, 160, w=80), box("0.927", 420, 160, w=70),
+                box("( 0.923, 0.493, 0.929, 0.928, 0.927 )", 40, 200, w=400)]
+    assert dust._classify(finished).id == "mezus_span"
+    pick = dust._pick(finished, screen("mezus_span"))
+    assert (pick.value, pick.warnings) == ("0.927", [])
+
+    running = [box("Span Test", 0, 0), box(">>>4.", 0, 100), box("mg/cm2", 300, 160), box("0.924", 420, 160)]
+    assert dust._classify(running).id == "mezus_span_running"
+    table = [box("Running", 0, 0), box("PM Analyzer", 500, 0), box("00h", 100, 50), box("01h", 160, 50),
+             box("02h", 220, 50), box("1.0", 100, 80)]
+    assert dust._classify(table).kind == "multi"
 
 
 def test_no_label_means_no_pick():
