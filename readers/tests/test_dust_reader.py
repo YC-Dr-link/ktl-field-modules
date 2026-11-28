@@ -24,9 +24,20 @@ def screen(screen_id):
 def test_classify_by_screen_title():
     assert dust._classify([box("CALIBRATION MODE", 0, 0)]).id == "bam_calibration"
     assert dust._classify([box("Calibrate Setup", 0, 0)]).id == "bam_setup"
-    assert dust._classify([box("Data Recall", 0, 0)]).id == "bam_recall"
+    assert dust._classify([box("SETUP", 0, 0), box("ABS:", 0, 50)]).id == "bam_setup"
+    assert dust._classify([box("Conc.-0.006", 0, 0), box("SELECT DAY", 0, 50)]).id == "bam_recall"
     assert dust._classify([box("Running", 0, 0)]).kind == "measuring"
     assert dust._classify([box("648185", 0, 0), box("24.4", 0, 50)]) is None
+
+
+def test_body_button_text_does_not_decide_screen():
+    # 'Data Recall'은 BAM 몸체 버튼이라 어느 화면 사진에나 찍힌다
+    assert dust._classify([box("Data Recall", 0, 500), box("Conc 0.012", 0, 0)]) is None
+
+
+def test_garbled_cal_mass_label_still_matches():
+    for text in ("CAL MASS m:", "CAC MASS m:", "CHL MASS m:"):
+        assert dust._label_remainder(box(text, 0, 0), screen("bam_calibration")) == "m:"
 
 
 def test_label_value_on_same_row_beats_bigger_counts():
@@ -62,6 +73,20 @@ def test_suspicious_values_get_low_confidence_and_warning(value, code):
     assert pick.warnings[0].code == code
 
 
+def test_row_reread_rescues_garbled_value():
+    boxes = [box("CAL MASS m:", 0, 0, w=150), box("03/3 m88m2", 200, 0)]
+    reread = lambda label: [("50.883 m9/cm2", 0.85, box("x", 150, 0)), ("0.883 m9/cm2", 0.93, box("x", 150, 5))]
+    pick = dust._pick(boxes, screen("bam_calibration"), reread)
+    assert (pick.value, pick.confidence, pick.warnings) == ("0.883", 0.93, [])
+
+
+def test_row_reread_disagreeing_with_neighbour_needs_check():
+    boxes = [box("CAL MASS m:", 0, 0, w=150), box("0.882", 200, 0)]
+    pick = dust._pick(boxes, screen("bam_calibration"), lambda label: [("0.883 mg/cm2", 0.95, box("x", 150, 0))])
+    assert pick.confidence <= 0.5
+    assert pick.warnings[0].code == "OCR_VARIANTS_DISAGREE"
+
+
 def test_two_labels_with_different_values_need_check():
     boxes = [box("CAL MASS", 0, 0), box("0.823", 200, 0), box("CAL MASS", 0, 300), box("0.851", 200, 300)]
     pick = dust._pick(boxes, screen("bam_calibration"))
@@ -81,6 +106,7 @@ def fake_photo(monkeypatch):
     monkeypatch.setattr(preprocess, "load_image", lambda _path: np.zeros(shape["value"], np.uint8))
     monkeypatch.setattr(dust.DustReader, "__init__", lambda self: None)
     monkeypatch.setattr(dust, "_read_crop", lambda *_args: None)
+    monkeypatch.setattr(dust, "_row_reader", lambda _image: lambda _label: [])
 
     def use(boxes, size=(1200, 1600, 3)):
         shape["value"] = size
@@ -92,7 +118,7 @@ def fake_photo(monkeypatch):
 
 
 def test_reader_reads_labelled_value_with_bbox(fake_photo):
-    reader, _ = fake_photo([box("Data Recall", 0, 0), box("Conc", 10, 60, w=60), box("-0.004", 100, 60),
+    reader, _ = fake_photo([box("SELECT DAY", 0, 300), box("Conc", 10, 60, w=60), box("-0.004", 100, 60),
                             box("AT", 10, 120, w=30), box("24.4", 100, 120)])
     result = reader.read("unused.jpg", "blank_1")
     value = result.values[0]
@@ -130,14 +156,19 @@ def test_item_and_screen_mismatch_lowers_confidence(fake_photo):
     assert result.warnings[0].code == "ITEM_SCREEN_MISMATCH"
 
 
-def test_crop_reading_that_disagrees_is_flagged(fake_photo, monkeypatch):
-    reader, _ = fake_photo([box("CALIBRATE SETUP", 0, 0), box("ABS", 0, 60, w=50), box("0.86", 80, 60)])
+def test_crop_is_read_only_when_label_value_is_missing(fake_photo, monkeypatch):
     crop_pick = dust._Pick("0.865", 0.97, box("0.865", 0, 0))
-    monkeypatch.setattr(dust, "_read_crop", lambda *_args: (crop_pick, [80, 60, 200, 90]))
+    calls = []
+    monkeypatch.setattr(dust, "_read_crop", lambda *_args: calls.append(1) or (crop_pick, [80, 60, 200, 90]))
+
+    reader, _ = fake_photo([box("CALIBRATE SETUP", 0, 0), box("ABS", 0, 60, w=50), box("0.866", 80, 60)])
+    assert reader.read("unused.jpg", "span_film").values[0].value == "0.866"
+    assert calls == []
+
+    reader, _ = fake_photo([box("CALIBRATE SETUP", 0, 0), box("ABS", 0, 60, w=50)])
     result = reader.read("unused.jpg", "span_film")
-    assert result.values[0].value == "0.865"
-    assert result.values[0].confidence <= 0.5
-    assert any(w.code == "OCR_VARIANTS_DISAGREE" for w in result.warnings)
+    assert (result.values[0].value, result.values[0].bbox) == ("0.865", [80, 60, 200, 90])
+    assert calls == [1]
 
 
 def test_unreadable_file_raises_read_error(tmp_path):

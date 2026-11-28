@@ -4,8 +4,10 @@
 2) 사진 전체를 한 번 OCR → 화면 종류를 글자로 판별 (CALIBRATION MODE · CALIBRATE SETUP · Data Recall · MEZUS 기준점 시험 …).
    종류를 모르면 빈칸, 측정 중 화면이면 빈칸 + PRE_MEASURE_SCREEN.
 3) 그 화면의 칸 이름(라벨: CAL MASS · ABS · Conc) 옆(오른쪽 · 아래) 숫자만 고른다. '가장 큰 숫자'는 쓰지 않는다.
+   라벨 오른쪽 줄만 잘라 글자 인식을 한 번 더 해서(장당 0.1초) 옆 숫자와 대조한다 — LCD 점 글자가 자주 깨지므로.
 4) 형식 · 범위 검사. 카운트(6자리 정수) · 메뉴 번호(끝이 점) · 0.000은 신뢰도 0.5 이하 + 경고.
-5) 전체 OCR로 확실히 못 읽었고 시간이 남으면 화면을 잘라 한 번 더 읽어 대조한다 (1장 10초 안).
+   검사를 통과한 값끼리 다르면 0.5 이하 + 경고.
+5) 사진 전체에서 라벨 옆 값을 못 찾았고 시간이 남으면 화면을 잘라 한 번 더 읽는다 (1장 10초 안).
 
 빈칸 = values가 빈 ReadResult (서버가 needs_check로 채운다, API명세 §3.2).
 화면 종류 목록은 _SCREENS 데이터만 고치면 된다 (devices.PROFILES와 같은 방식).
@@ -21,8 +23,9 @@ from ktl_contract import ReadError, ReadResult, Value, Warning
 
 MIN_LONG_SIDE = 512        # 긴 변이 이보다 작으면 판독하지 않는다 (라돈 기기 확인용 작은 사진 등)
 CROP_WIDTH = 800           # 화면 자르기 폭
-GOOD_CONFIDENCE = 0.8      # 전체 OCR 결과가 이 이상이고 검사를 통과하면 자르기 OCR을 생략
-CROP_BUDGET_S = 6.0        # 여기까지 쓴 시간이 이보다 길면 자르기 OCR을 하지 않는다 (서버 10초 제한)
+ROW_WIDTH = 9              # 라벨 오른쪽 줄 다시 읽기 폭 (라벨 높이의 배수, 견본: "0.883 mg/cm2"가 다 들어옴)
+ROW_TRIMS = ((0.0, 0.0), (0.2, 0.0), (0.0, 0.2))   # 줄 띠 위 · 아래를 라벨 높이의 이 비율만큼 깎아 본다 (윗줄 섞임 대비)
+CROP_BUDGET_S = 6.0       # 여기까지 쓴 시간이 이보다 길면 자르기 OCR을 하지 않는다 (서버 10초 제한)
 LOW = 0.5                  # 검사 실패 시 신뢰도 상한
 
 _ITEM_LABELS = {
@@ -39,31 +42,34 @@ class _Screen:
     title: str                         # 경고 문장에 쓰는 화면 이름
     match: tuple[str, ...]             # 이 글자(소문자 · 띄어쓰기 없음) 중 하나가 있으면 이 화면
     kind: str = "value"                # value: 라벨 옆 값 하나 · measuring: 측정 중 · multi: 값 목록(2차)
-    labels: tuple[str, ...] = ()       # 값 칸 이름 (글자가 이것으로 시작하면 라벨)
+    labels: tuple[str, ...] = ()       # 값 칸 이름 정규식 (글자 앞부분이 맞으면 라벨. OCR이 CAL→CAC·CHL로 읽기도 함)
     label: str = ""                    # Value에 붙일 칸 표시 이름
     unit: str | None = None
     pattern: str = r"^[+-]?\d+\.\d+$"  # 값 형식
     value_range: tuple[float, float] | None = None
     items: frozenset[str] = field(default_factory=frozenset)   # 이 화면에서 읽는 촬영 항목 (비면 검사 안 함)
     sides: tuple[str, ...] = ("right", "below")                # 라벨 기준 값을 찾는 방향
+    reread_row: bool = True            # 라벨 오른쪽 줄만 잘라 한 번 더 읽는다 (LCD 점 글자를 전체 OCR이 자주 깨뜨림)
 
 
 # 순서대로 대조한다 (먼저 맞는 것). 화면 종류 · 라벨 · 항목 연결은 이슈 #6(통합 검증 V2 §8)에 적힌 것.
-# TODO(확인 필요): 값 범위는 이슈의 예시값(CAL MASS 0.8xx · ABS 0.865 · Conc -0.00x)만 보고 넓게 잡았다. 실제 허용 범위를 담당자에게 확인.
-# TODO(확인 필요): 중간필름 · 직선성 · 측정유량 · 온도/압력/습도 화면의 종류와 라벨을 모른다 → 지금은 '모르는 화면'이라 빈칸.
+# 'Data Recall'은 BAM 몸체 버튼 글자라 모든 BAM 사진에 보이므로 화면 판별에 쓰지 않는다 (화면 안 SELECT DAY로 판별).
+# TODO(확인 필요): 값 범위는 이슈의 예시값(CAL MASS 0.8xx · ABS 0.865 · Conc -0.00x)과 견본(CAL MASS 0.524)만 보고 넓게 잡았다.
+# TODO(확인 필요): 중간필름 · 직선성 · 온도/압력/습도 화면의 종류와 라벨을 모른다 → 지금은 '모르는 화면'이라 빈칸.
+#                  측정유량은 견본상 Alicat 유량계 화면 → flowmeter Reader 쪽과 연결할지 확인.
 _SCREENS: tuple[_Screen, ...] = (
-    _Screen("bam_calibration", "CALIBRATION MODE", ("calibrationmode",), labels=("calmass",), label="CAL MASS",
-            unit="mg/cm²", pattern=r"^\d\.\d{3}$", value_range=(0.3, 1.5),
+    _Screen("bam_calibration", "CALIBRATION MODE", ("calibrationmode", "refmbrn"), labels=(r"c\w{1,2}mass",),
+            label="CAL MASS", unit="mg/cm²", pattern=r"^\d\.\d{3}$", value_range=(0.3, 1.5),
             items=frozenset({"span_1", "span_2", "rep_1", "rep_2", "rep_3"})),
-    _Screen("bam_setup", "CALIBRATE SETUP", ("calibratesetup",), labels=("abs",), label="ABS",
+    _Screen("bam_setup", "CALIBRATE SETUP", ("calibratesetup", "spancheck", "abs:"), labels=(r"abs",), label="ABS",
             unit="mg/cm²", pattern=r"^\d\.\d{3}$", value_range=(0.3, 1.5), items=frozenset({"span_film"})),
-    _Screen("bam_recall", "Data Recall", ("datarecall",), labels=("conc",), label="Conc",
+    _Screen("bam_recall", "Data Recall", ("selectday",), labels=(r"conc",), label="Conc",
             unit="mg/m³", pattern=r"^[+-]?\d\.\d{3}$", value_range=(-0.1, 0.1),
             items=frozenset({"blank_1", "blank_2", "blank_3"})),
     # TODO(확인 필요): MEZUS 화면 글자는 devices.PROFILES의 mezus610(spantest · mg/cm2 · running)만 근거. 실제 라벨 확인 필요.
-    _Screen("mezus_span", "MEZUS 기준점 시험", ("spantest", "기준점시험"), labels=("mg/cm2", "mg/cm²"),
+    _Screen("mezus_span", "MEZUS 기준점 시험", ("spantest", "기준점시험"), labels=(r"m[g9]/cm[2²]",),
             label="mg/cm²", unit="mg/cm²", pattern=r"^\d\.\d{3}$", value_range=(0.3, 1.5),
-            sides=("below", "left", "right")),
+            sides=("below", "left", "right"), reread_row=False),
     _Screen("mezus_table", "MEZUS 표보기", ("표보기", "tableview"), kind="multi"),
     _Screen("mezus_measuring", "MEZUS 측정 중", ("running", "측정중"), kind="measuring"),
 )
@@ -108,10 +114,10 @@ def _number_in(text: str) -> str | None:
 
 
 def _is_value_box(box: _Box) -> bool:
-    """숫자가 글자의 절반 이상인 상자만 값 후보 ("mg/cm2" · "MEZUS 610" 같은 이름표는 제외)."""
+    """숫자로 시작하거나("0.883 mg/cm2") 숫자가 글자의 절반 이상인 상자만 값 후보 ("mg/cm2" · "MEZUS 610"은 제외)."""
     text = re.sub(r"\s+", "", box.text)
     number = _number_in(text)
-    return number is not None and len(number) * 2 >= len(text)
+    return number is not None and (text.startswith(number) or len(number) * 2 >= len(text))
 
 
 def _classify(boxes: list[_Box]) -> _Screen | None:
@@ -123,8 +129,8 @@ def _label_remainder(box: _Box, screen: _Screen) -> str | None:
     """라벨 글자면 라벨 뒤에 남은 글자 (없으면 ""). 라벨이 아니면 None."""
     text = _norm(box.text)
     for label in screen.labels:
-        if text.startswith(label):
-            return text[len(label):]
+        if match := re.match(label, text):
+            return text[match.end():]
     return None
 
 
@@ -167,28 +173,53 @@ def _check(value: str, confidence: float, screen: _Screen) -> tuple[float, list[
     return (min(LOW, confidence) if warnings else confidence), warnings
 
 
-def _pick(boxes: list[_Box], screen: _Screen) -> _Pick | None:
-    """화면의 라벨 옆 값. 라벨을 못 찾거나 옆에 숫자가 없으면 None."""
+def _agree(reads: list[tuple[str, float, _Box]], screen: _Screen) -> _Pick:
+    """같은 칸을 두 방법(옆 상자 · 줄 다시 읽기)으로 읽은 값 맞추기. 검사를 통과한 값끼리 다르면 0.5 이하."""
+    checked = []
+    for value, score, box in reads:
+        confidence, warnings = _check(value, score, screen)
+        checked.append(_Pick(value, confidence, box, warnings))
+    valid = [p for p in checked if not p.warnings]
+    if not valid:
+        return max(checked, key=lambda p: p.confidence)
+    best = max(valid, key=lambda p: p.confidence)
+    if len({p.value for p in valid}) > 1:
+        best.confidence = min(LOW, best.confidence)
+        best.warnings.append(Warning("OCR_VARIANTS_DISAGREE", f"{screen.label} 값을 두 번 읽은 결과가 다릅니다. 값을 확인해 주세요."))
+    return best
+
+
+def _pick(boxes: list[_Box], screen: _Screen, reread=None) -> _Pick | None:
+    """화면의 라벨 옆 값. 라벨을 못 찾거나 옆에 숫자가 없으면 None.
+
+    reread(label_box) → [(글자, 점수, 상자), …]: 라벨 오른쪽 줄을 따로 읽는 함수 (없으면 옆 상자만 쓴다).
+    """
     numbers = [b for b in boxes if _is_value_box(b)]
-    found: list[tuple[str, float, _Box]] = []
+    found: list[_Pick] = []
     for box in boxes:
         rest = _label_remainder(box, screen)
         if rest is None:
             continue
-        inline = _number_in(rest) if rest else None
-        if inline is not None:
-            found.append((inline, box.score, box))
-        elif (near := _neighbour(box, numbers, screen.sides)) is not None:
-            found.append((_number_in(near.text), min(box.score, near.score), near))
+        reads: list[tuple[str, float, _Box]] = []
+        if rest and (inline := _number_in(rest)) is not None:
+            reads.append((inline, box.score, box))
+        else:
+            if (near := _neighbour(box, numbers, screen.sides)) is not None:
+                reads.append((_number_in(near.text), min(box.score, near.score), near))
+            for text, score, row_box in (reread(box) if reread is not None and screen.reread_row else []):
+                if match := re.match(r"\s*[:;]?\s*([+-]?\d+(?:\.\d+)?\.?)", text):
+                    reads.append((match.group(1), score, row_box))
+        if reads:
+            found.append(_agree(reads, screen))
     if not found:
         return None
 
-    value, confidence, box = max(found, key=lambda f: f[1])
-    confidence, warnings = _check(value, confidence, screen)
-    if len({f[0] for f in found}) > 1:
-        confidence = min(LOW, confidence)
-        warnings.append(Warning("MULTIPLE_CANDIDATES", f"{screen.label} 칸 값 후보가 여러 개입니다. 값을 확인해 주세요."))
-    return _Pick(value, max(0.0, min(1.0, confidence)), box, warnings)
+    pick = max(found, key=lambda p: p.confidence)
+    if len({p.value for p in found}) > 1:
+        pick.confidence = min(LOW, pick.confidence)
+        pick.warnings.append(Warning("MULTIPLE_CANDIDATES", f"{screen.label} 칸 값 후보가 여러 개입니다. 값을 확인해 주세요."))
+    pick.confidence = max(0.0, min(1.0, pick.confidence))
+    return pick
 
 
 def _ocr_boxes(image) -> list[_Box]:
@@ -209,6 +240,39 @@ def _ocr_boxes(image) -> list[_Box]:
     return out
 
 
+def _row_reader(image):
+    """라벨 오른쪽 줄(라벨 높이 그대로, 폭 = 라벨 높이 × ROW_WIDTH)만 글자 인식. 장당 0.1초 안쪽.
+
+    글자 찾기(det) 없이 인식(rec)만 돌린다. 줄 높이를 라벨에 딱 맞춰야 윗줄 카운트가 섞이지 않는다.
+    """
+    from . import screen as screen_module
+
+    height, width = image.shape[:2]
+
+    def reread(label: _Box) -> list[tuple[str, float, _Box]]:
+        engine = screen_module._engine
+        x1, x2 = int(label.x2), int(min(width, label.x2 + ROW_WIDTH * label.h))
+        if engine is None or x2 - x1 < 2 * label.h:
+            return []
+        reads = []
+        saved = (engine.use_det, engine.use_cls, engine.use_rec)
+        try:   # rapidocr는 호출 인자를 기억하므로 끝나면 원래대로 돌린다 (screen.py의 다음 OCR이 깨지지 않게)
+            for top, bottom in ROW_TRIMS:
+                y1 = int(max(0, label.y1 + top * label.h))
+                y2 = int(min(height, label.y2 + 1 - bottom * label.h))
+                if y2 - y1 < 4:
+                    continue
+                result = engine(image[y1:y2, x1:x2], use_det=False, use_cls=False, use_rec=True)
+                if result.txts:
+                    score = max(0.0, min(1.0, float(result.scores[0])))
+                    reads.append((result.txts[0], score, _Box(result.txts[0], score, x1, y1, x2, y2)))
+        finally:
+            engine.use_det, engine.use_cls, engine.use_rec = saved
+        return reads
+
+    return reread
+
+
 def _read_crop(image, boxes: list[_Box], screen: _Screen) -> tuple[_Pick, list[int]] | None:
     """화면을 잘라(고른 쪽 하나만) 다시 읽는다. 화면을 못 찾으면 None. 돌려주는 bbox는 받은 사진 좌표."""
     import numpy as np
@@ -221,7 +285,7 @@ def _read_crop(image, boxes: list[_Box], screen: _Screen) -> tuple[_Pick, list[i
     except ReadError:
         return None
     crop, source_to_crop, _ = crops[0]
-    pick = _pick(_ocr_boxes(crop), screen)
+    pick = _pick(_ocr_boxes(crop), screen, _row_reader(crop))
     if pick is None:
         return None
     return pick, _to_source(pick.box, np.linalg.inv(source_to_crop), image.shape)
@@ -288,18 +352,13 @@ class DustReader:
             # TODO(확인 필요): 한 화면의 값 목록(MEZUS 5회 · 공시험 표)은 2차 (ktl-field-server#46). 지금은 빈칸.
             return _blank("MULTI_VALUE_SCREEN", f"{screen.title} 화면의 여러 값은 아직 자동으로 읽지 않습니다. 직접 입력해 주세요.")
 
-        pick = _pick(boxes, screen)
+        pick = _pick(boxes, screen, _row_reader(image))
         bbox = _bbox(pick.box, image.shape) if pick else None
-        if (pick is None or pick.confidence < GOOD_CONFIDENCE) and time.monotonic() - start < CROP_BUDGET_S:
+        if pick is None and time.monotonic() - start < CROP_BUDGET_S:
+            # 사진 전체에서 라벨 · 값을 못 찾았을 때만 화면을 잘라(고른 쪽 하나) 한 번 더 읽는다
             cropped = _read_crop(image, boxes, screen)
             if cropped is not None:
-                crop_pick, crop_bbox = cropped
-                if pick is None or crop_pick.confidence > pick.confidence:
-                    if pick is not None and pick.value != crop_pick.value:
-                        crop_pick.confidence = min(LOW, crop_pick.confidence)
-                        crop_pick.warnings.append(Warning(
-                            "OCR_VARIANTS_DISAGREE", "사진 전체와 화면 자르기의 판독값이 다릅니다. 값을 확인해 주세요."))
-                    pick, bbox = crop_pick, crop_bbox
+                pick, bbox = cropped
         if pick is None:
             return _blank("LABEL_NOT_FOUND", f"{screen.title} 화면에서 {screen.label} 값을 찾지 못했습니다. 값을 직접 확인해 주세요.")
 
