@@ -36,8 +36,17 @@ def test_body_button_text_does_not_decide_screen():
 
 
 def test_garbled_cal_mass_label_still_matches():
-    for text in ("CAL MASS m:", "CAC MASS m:", "CHL MASS m:"):
+    for text in ("CAL MASS m:", "CAC MASS m:", "CHL MASS m:", "MASS m:"):   # 'CAL'이 따로 떨어져 읽히기도 함
         assert dust._label_remainder(box(text, 0, 0), screen("bam_calibration")) == "m:"
+
+
+def test_garbled_inline_conc_is_rescued_by_full_row_reread():
+    boxes = [box("SELECT DAY", 0, 300), box("C000-5005", 0, 0, w=200)]
+    pick = dust._pick(boxes, screen("bam_recall"))
+    assert pick.confidence <= 0.5                       # 'C000-5005' 그대로면 형식 검사 실패
+    reread = lambda label: [("mg/m3", 0.9, box("x", 200, 0)), ("Conc -0.005 mg/m3", 0.95, box("x", 0, 0))]
+    pick = dust._pick(boxes, screen("bam_recall"), reread)
+    assert (pick.value, pick.confidence, pick.warnings) == ("-0.005", 0.95, [])
 
 
 def test_label_value_on_same_row_beats_bigger_counts():

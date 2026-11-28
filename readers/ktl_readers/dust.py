@@ -58,12 +58,12 @@ class _Screen:
 # TODO(확인 필요): 중간필름 · 직선성 · 온도/압력/습도 화면의 종류와 라벨을 모른다 → 지금은 '모르는 화면'이라 빈칸.
 #                  측정유량은 견본상 Alicat 유량계 화면 → flowmeter Reader 쪽과 연결할지 확인.
 _SCREENS: tuple[_Screen, ...] = (
-    _Screen("bam_calibration", "CALIBRATION MODE", ("calibrationmode", "refmbrn"), labels=(r"c\w{1,2}mass",),
+    _Screen("bam_calibration", "CALIBRATION MODE", ("calibrationmode", "refmbrn"), labels=(r"(?:c?\w{1,2})?mass",),
             label="CAL MASS", unit="mg/cm²", pattern=r"^\d\.\d{3}$", value_range=(0.3, 1.5),
             items=frozenset({"span_1", "span_2", "rep_1", "rep_2", "rep_3"})),
     _Screen("bam_setup", "CALIBRATE SETUP", ("calibratesetup", "spancheck", "abs:"), labels=(r"abs",), label="ABS",
             unit="mg/cm²", pattern=r"^\d\.\d{3}$", value_range=(0.3, 1.5), items=frozenset({"span_film"})),
-    _Screen("bam_recall", "Data Recall", ("selectday",), labels=(r"conc",), label="Conc",
+    _Screen("bam_recall", "Data Recall", ("selectday",), labels=(r"c[o0][n0][c0]",), label="Conc",
             unit="mg/m³", pattern=r"^[+-]?\d\.\d{3}$", value_range=(-0.1, 0.1),
             items=frozenset({"blank_1", "blank_2", "blank_3"})),
     # MEZUS (견본 3장 기준): OCR이 한글 화면 글자(기준점 시험 · 필름밀도 · 표보기)를 못 읽으므로 영문 · 숫자로 판별한다.
@@ -212,9 +212,13 @@ def _pick(boxes: list[_Box], screen: _Screen, reread=None) -> _Pick | None:
         else:
             if (near := _neighbour(box, numbers, screen.sides)) is not None:
                 reads.append((_number_in(near.text), min(box.score, near.score), near))
-            for text, score, row_box in (reread(box) if reread is not None and screen.reread_row else []):
-                if match := re.match(r"\s*[:;]?\s*([+-]?\d+(?:\.\d+)?\.?)", text):
-                    reads.append((match.group(1), score, row_box))
+        for text, score, row_box in (reread(box) if reread is not None and screen.reread_row else []):
+            label_rest = _label_remainder(_Box(text, score, 0, 0, 0, 0), screen)
+            if label_rest is not None:       # 라벨부터 읽은 줄: 라벨 뒤 첫 숫자
+                if (number := _number_in(label_rest)) is not None:
+                    reads.append((number, score, row_box))
+            elif match := re.match(r"\s*[:;]?\s*([+-]?\d+(?:\.\d+)?\.?)", text):   # 값만 읽은 띠: 맨 앞 숫자
+                reads.append((match.group(1), score, row_box))
         if reads:
             found.append(_agree(reads, screen))
     if not found:
@@ -256,14 +260,17 @@ def _row_reader(image):
     height, width = image.shape[:2]
 
     def reread(label: _Box) -> list[tuple[str, float, _Box]]:
+        """라벨 오른쪽 띠(값만) 3가지 + 라벨부터 값까지 한 줄(라벨이 값과 붙어 깨진 경우) 1가지."""
         engine = screen_module._engine
-        x1, x2 = int(label.x2), int(min(width, label.x2 + ROW_WIDTH * label.h))
-        if engine is None or x2 - x1 < 2 * label.h:
+        right = int(min(width, label.x2 + ROW_WIDTH * label.h))
+        if engine is None or right - label.x2 < 2 * label.h:
             return []
+        strips = [(int(label.x2), top, bottom) for top, bottom in ROW_TRIMS] + [(int(max(0, label.x1)), 0.0, 0.0)]
         reads = []
         saved = (engine.use_det, engine.use_cls, engine.use_rec)
         try:   # rapidocr는 호출 인자를 기억하므로 끝나면 원래대로 돌린다 (screen.py의 다음 OCR이 깨지지 않게)
-            for top, bottom in ROW_TRIMS:
+            for x1, top, bottom in strips:
+                x2 = right
                 y1 = int(max(0, label.y1 + top * label.h))
                 y2 = int(min(height, label.y2 + 1 - bottom * label.h))
                 if y2 - y1 < 4:
