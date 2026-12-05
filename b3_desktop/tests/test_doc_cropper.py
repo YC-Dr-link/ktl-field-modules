@@ -11,15 +11,16 @@ from time import perf_counter
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 import pytest
 
-from b3_cropper import delete_preset, doc_cropper, list_presets, save_preset
-from b3_cropper.contracts import ApprovalCatalogEntry, CropError, IngestPageResult, LocalCrop, SafeImage
+from b3_cropper import delete_preset, doc_cropper, inspect_crop_before_ai, list_presets, save_preset
+from b3_cropper.contracts import (ApprovalCatalogEntry, CropError, IngestPageResult, LocalCrop,
+                                  PreAICheckResult, SafeImage)
 from b3_cropper.debug_viz import save_debug
 from b3_cropper.doc_cropper import crop_document, detect_cells_for_editor
-from conftest import (BOTTOM_X, BOTTOM_Y, DATE, HEADER, KEYS, LABEL, PRIVATE,
-                      ROWS, TOP, assert_clean_png, rgb)
+from conftest import (BOTTOM, BOTTOM_X, BOTTOM_Y, DATE, HEADER, KEYS, LABEL, PRIVATE,
+                      ROWS, TOP, _grid, assert_clean_png, rgb)
 
 
 def _match(pixels, color, tolerance=12):
@@ -89,6 +90,106 @@ def test_orientation_90_180_270_recovery(record, save_record, rotate):
     page, = crop_document(path)
     _check_rows(page)
     _check_dates(page, _sha(path))
+
+
+@pytest.mark.parametrize("first_divider", [.148, .20])
+def test_equal_height_orientation_and_date_column_snap(record, save_record, first_divider):
+    sheet = record.copy()
+    left, y, right, _ = BOTTOM
+    width, height = right - left, TOP[3] - TOP[1]
+    draw = ImageDraw.Draw(sheet)
+    draw.rectangle((0, y - 10, sheet.width, sheet.height), fill="white")
+    xs, ys = _grid(draw, (left, y, right, y + height), (0, first_divider, *BOTTOM_X[2:]),
+                   (0, *(.115 + i * .885 / 6 for i in range(7))))
+    draw.rectangle((left + 12, ys[0] + 8, xs[1] - 8, ys[1] - 8), fill=HEADER)
+    for y0, y1 in zip(ys[1:], ys[2:]):
+        cy = (y0 + y1) // 2
+        draw.rectangle((left + 20, cy - 6, xs[1] - 20, cy + 6), fill=DATE)
+        draw.rectangle((xs[1] + round(.007 * width), cy - 6,
+                        xs[1] + round(.027 * width), cy + 6), fill=PRIVATE)
+
+    source = sheet.transpose(Image.Transpose.ROTATE_180)
+    path = save_record(source)
+    page, = crop_document(path)
+    _check_rows(page)
+    dates, = page.ai_crops
+    assert dates.tag == "past_dates_p0"
+    pixels = rgb(dates.clean_png_bytes)
+    assert cv2.countNonZero(_match(pixels, PRIVATE)) == 0
+    assert cv2.countNonZero(_match(pixels, HEADER, tolerance=3)) == 0
+    marked = np.flatnonzero((_match(pixels, DATE) != 0).mean(axis=1) > .4)
+    assert len(marked) > 0 and np.count_nonzero(np.diff(marked) > 1) == 5
+    expected_right = min(.176, first_divider - .005)
+    assert pixels.shape[1] == pytest.approx((expected_right - .008) * 1400, abs=3)
+
+    # The debug outline must follow the snapped edge in original, upside-down pixels.
+    outlines = []
+    doc_cropper._crop_page(cv2.cvtColor(np.asarray(source), cv2.COLOR_RGB2BGR), 0, _sha(path),
+                           doc_cropper._doc_preset(None), outlines)
+    quad, = [quad for key, _, quad in outlines if key == "past_dates"]
+    assert quad[:, 0].min() == pytest.approx(source.width - 1 - (left + expected_right * width), abs=3)
+    assert quad[:, 1].max() == pytest.approx(source.height - 1 - (y + .115 * height), abs=3)
+
+
+def test_non_record_layout_rejected_before_cropping(save_record, doc_config, tmp_path):
+    sheet = Image.new("RGB", (600, 850), "white")
+    draw = ImageDraw.Draw(sheet)
+    _grid(draw, (40, 80, 560, 280), (0, 1), (0, .5, 1))
+    _grid(draw, (40, 400, 560, 720), (0, .5, 1), (0, .5, 1))
+    path = save_record(sheet)
+    page, = crop_document(path)
+    assert page.warnings == ("TABLE_LAYOUT_MISMATCH",)
+    assert page.local_crops == page.ai_crops == ()
+    assert page.serial_crop is None
+
+    doc_config.update(preset_id="synthetic_boxes", skip_layout_check=True)
+    unchecked, = crop_document(path, save_preset(doc_config, tmp_path))
+    assert unchecked.warnings == () and unchecked.local_crops and unchecked.ai_crops
+
+
+def _crop_png(image):
+    ok, data = cv2.imencode(".png", image)
+    assert ok
+    return data.tobytes()
+
+
+def test_pre_ai_content_passes(save_record):
+    page, = crop_document(save_record())
+    dates, = page.ai_crops
+    assert inspect_crop_before_ai(dates.clean_png_bytes, kind="date_column") == PreAICheckResult("pass")
+    field = np.full((48, 180, 3), 255, np.uint8)
+    cv2.putText(field, "(1)", (18, 39), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (0, 0, 0), 2)
+    assert inspect_crop_before_ai(bytearray(_crop_png(field))) == PreAICheckResult("pass")
+    field[:] = 255
+    cv2.rectangle(field, (20, 19), (160, 32), DATE[::-1], -1)
+    assert inspect_crop_before_ai(_crop_png(field)) == PreAICheckResult("pass")
+
+
+def test_pre_ai_blank_field_and_empty_grid():
+    image = np.full((220, 96, 3), 255, np.uint8)
+    blank = PreAICheckResult("blank", "EMPTY_CROP_CONTENT")
+    assert inspect_crop_before_ai(_crop_png(image)) == blank
+    for y in range(10, 210, 20):
+        cv2.line(image, (0, y), (95, y), (0, 0, 0), 1, cv2.LINE_AA)
+    image[15, 40] = 0
+    assert inspect_crop_before_ai(_crop_png(image), kind="date_column") == blank
+
+
+def test_pre_ai_stamp_precedes_divider_and_divider_depends_on_kind():
+    image = np.full((100, 120, 3), 255, np.uint8)
+    cv2.line(image, (60, 15), (60, 83), (0, 0, 0), 2)
+    divider = PreAICheckResult("blocked", "INTERIOR_COLUMN_LINE")
+    assert inspect_crop_before_ai(_crop_png(image), kind="date_column") == divider
+    assert inspect_crop_before_ai(_crop_png(image)) == PreAICheckResult("pass")
+    cv2.line(image, (60, 0), (60, 99), (0, 0, 0), 2)
+    assert inspect_crop_before_ai(_crop_png(image)) == divider
+    cv2.circle(image, (35, 35), 12, (35, 35, 210), -1)
+    assert inspect_crop_before_ai(_crop_png(image)) == PreAICheckResult("blocked", "RED_STAMP_DETECTED")
+
+
+@pytest.mark.parametrize("payload", [None, b"", b"synthetic invalid bytes", _crop_png(np.zeros((3, 8), np.uint8))])
+def test_pre_ai_invalid_image(payload):
+    assert inspect_crop_before_ai(payload) == PreAICheckResult("blocked", "INVALID_CROP_IMAGE")
 
 
 def test_multipage_pdf_and_broken_page(pdf_record):

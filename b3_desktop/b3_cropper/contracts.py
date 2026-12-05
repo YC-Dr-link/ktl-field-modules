@@ -10,6 +10,7 @@ ValueStatus = Literal["auto", "needs_check", "confirmed", "edited", "failed"]
 ConvertMode = Literal["number", "x1000"]
 DeviceCategory = Literal["sampling", "dust", "generic"]
 SpecMode = Literal["enum_locked", "open_discovery"]
+PreAICheckStatus = Literal["pass", "blank", "blocked"]
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,12 @@ class SafeImage:
     tag: str
     clean_png_bytes: bytes
     source_sha256: str
+
+
+@dataclass(frozen=True)
+class PreAICheckResult:
+    status: PreAICheckStatus
+    reason: str = ""
 
 
 @dataclass(frozen=True)

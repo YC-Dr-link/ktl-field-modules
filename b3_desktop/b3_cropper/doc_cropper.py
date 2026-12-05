@@ -11,12 +11,15 @@ from pathlib import Path
 import re
 from tempfile import NamedTemporaryFile
 from threading import Lock
+from typing import Literal
 
 import cv2
 import numpy as np
 import pypdfium2 as pdfium
 
-from .contracts import CropError, LocalCrop, PageCropBundle, SafeImage, _read_preset, _relative_box
+from .contracts import (
+    CropError, LocalCrop, PageCropBundle, PreAICheckResult, SafeImage, _read_preset, _relative_box,
+)
 
 _PDF_LOCK = Lock()  # PDFium cannot execute concurrently, even on different documents.
 
@@ -183,7 +186,7 @@ def _read_pages(path: str | Path) -> Iterator[tuple[int, np.ndarray, str]]:
 
 
 def _line_masks(image):
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
     _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     h, w = ink.shape
     horizontal = cv2.getStructuringElement(cv2.MORPH_RECT, (max(20, w // 20), 1))
@@ -247,18 +250,40 @@ def warp_table(image: np.ndarray, contour: np.ndarray, target_width: int = 1400)
 class _Table:
     pixels: np.ndarray
     to_source: np.ndarray
+    xs: list[float]
+    ys: list[float]
 
 
-def _aligned_tables(source, preset):
-    upright, contours, to_source = fix_orientation(source, preset["orientation_rule"])
+def _warp_tables(upright, contours, to_source, preset):
     if len(contours) < 2:
         return {}
+    bars = preset.get("editor_bars", {})
+    h_ratio = bars.get("h_bar_ratio", _DEFAULT_BAR_RATIO)
+    v_ratio = bars.get("v_bar_ratio", 0.25)
     result = {}
     for name, contour in (("top", contours[0]), ("bottom", contours[-1])):
         width = preset["tables"][name].get("target_width", 1400)
         pixels, to_upright = warp_table(upright, contour, width)
-        result[name] = _Table(pixels, to_source @ to_upright)
+        # Use the lightest channel so colored field ink does not look like dark grid rules.
+        b, g, r = cv2.split(pixels)
+        xs, ys = _table_grid(cv2.max(cv2.max(b, g), r), h_ratio, v_ratio)
+        result[name] = _Table(pixels, to_source @ to_upright, xs, ys)
     return result
+
+
+def _aligned_tables(source, preset):
+    rule = preset["orientation_rule"]
+    upright, contours, to_source = fix_orientation(source, rule)
+    tables = _warp_tables(upright, contours, to_source, preset)
+    if tables and rule.get("upside_down") == "smaller_table_top":
+        top_cols = len(tables["top"].xs) - 1
+        bottom_cols = len(tables["bottom"].xs) - 1
+        if top_cols >= 4 and bottom_cols == 2:
+            h, w = upright.shape[:2]
+            rot180 = np.array([[-1, 0, w - 1], [0, -1, h - 1], [0, 0, 1]])
+            upright = cv2.rotate(upright, cv2.ROTATE_180)
+            tables = _warp_tables(upright, _find_tables(upright), to_source @ rot180, preset)
+    return tables
 
 
 def _png(pixels):
@@ -268,10 +293,73 @@ def _png(pixels):
     return buf.tobytes()
 
 
+def inspect_crop_before_ai(
+    png_bytes: bytes,
+    *,
+    kind: Literal["date_column", "field"] = "field",
+) -> PreAICheckResult:
+    """Inspect decoded crop pixels before submitting them for recognition."""
+    if not isinstance(png_bytes, (bytes, bytearray)) or not png_bytes:
+        return PreAICheckResult("blocked", "INVALID_CROP_IMAGE")
+    try:
+        image = cv2.imdecode(np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    except cv2.error:
+        image = None
+    if image is None or min(image.shape[:2]) < 4:
+        return PreAICheckResult("blocked", "INVALID_CROP_IMAGE")
+
+    h, w = image.shape[:2]
+    # Only candidate seal pixels need signed channel differences.
+    candidates = cv2.inRange(image, (0, 0, 150), (200, 95, 255))
+    if cv2.countNonZero(candidates) >= 60:
+        b, g, r = image[candidates != 0].astype(np.int16).T
+        count = np.count_nonzero(((r - g) >= 75) & ((r - b) >= 55))
+        if count >= 60 and count / (h * w) >= 0.012:
+            return PreAICheckResult("blocked", "RED_STAMP_DETECTED")
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    x0, x1 = max(1, round(0.12 * w)), min(w - 1, round(0.88 * w))
+    if x1 > x0:
+        coverage = 0.55 if kind == "date_column" else 0.88
+        span_h = max(12, math.ceil(coverage * h))
+        dark = cv2.inRange(gray[:, x0:x1], 0, 199)
+        # A vertical opening acts on independent columns. Skip those with too little ink.
+        totals = cv2.reduce(dark, 0, cv2.REDUCE_SUM, dtype=cv2.CV_32S)[0]
+        eligible = totals >= 255 * span_h
+        if np.any(eligible):
+            # An even-height kernel shifts the opened line down one pixel.
+            columns = cv2.copyMakeBorder(dark[:, eligible], 0, 1, 0, 0, cv2.BORDER_CONSTANT, value=0)
+            vertical = cv2.morphologyEx(columns, cv2.MORPH_OPEN, np.ones((span_h, 1), np.uint8),
+                                        borderType=cv2.BORDER_CONSTANT, borderValue=0)
+            if np.any(np.count_nonzero(vertical, axis=0) >= coverage * h):
+                return PreAICheckResult("blocked", "INTERIOR_COLUMN_LINE")
+
+    px = max(1, min(w // 4, round(0.06 * w)))
+    py = max(1, min(h // 4, round(0.06 * h)))
+    inner = gray[py:-py, px:-px]
+    ink = cv2.inRange(inner, 0, 229)
+    # Keep bright colored content such as orange date marks out of the table-rule mask.
+    rule_ink = cv2.inRange(image[py:-py, px:-px], (0, 0, 0), (229, 229, 229))
+    horizontal = np.ones((1, max(16, inner.shape[1] // 3)), np.uint8)
+    rules = cv2.morphologyEx(rule_ink, cv2.MORPH_OPEN, horizontal)
+    ink = cv2.subtract(ink, cv2.dilate(rules, np.ones((3, 3), np.uint8)))
+    ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    if cv2.countNonZero(ink) < 20:
+        return PreAICheckResult("blank", "EMPTY_CROP_CONTENT")
+    return PreAICheckResult("pass", "")
+
+
 def _crop_page(source, index, digest, preset, outlines=None):
     tables = _aligned_tables(source, preset)
     if not tables:
         return PageCropBundle(index, None, (), (), ("TABLE_NOT_FOUND",))
+    top, bottom = tables["top"], tables["bottom"]
+    top_cols, top_rows = len(top.xs) - 1, len(top.ys) - 1
+    bot_cols, bot_rows = len(bottom.xs) - 1, len(bottom.ys) - 1
+    if preset.get("skip_layout_check") is not True and not (
+        2 <= top_cols <= 3 and top_rows >= 5 and bot_cols >= 4 and bot_rows >= 5
+    ):
+        return PageCropBundle(index, None, (), (), ("TABLE_LAYOUT_MISMATCH",))
     local, shareable = [], []
     serial = None
     for name, table in tables.items():
@@ -280,6 +368,11 @@ def _crop_page(source, index, digest, preset, outlines=None):
             if crop["route"] == "skip":
                 continue
             key, box = crop["key"], _relative_box(crop["rel_box"])
+            if (name == "bottom" and box[0] < 0.05 and box[2] <= 0.25
+                    and len(bottom.xs) > 2 and 0.08 <= bottom.xs[1] <= 0.25):
+                snapped_right = min(box[2], bottom.xs[1] - 0.005)
+                if snapped_right > box[0] + 0.03:
+                    box = (box[0], box[1], snapped_right, box[3])
             # Round inward so a fractional boundary cannot include the adjoining column.
             x0, y0 = math.ceil(box[0] * w), math.ceil(box[1] * h)
             x1, y1 = math.floor(box[2] * w), math.floor(box[3] * h)
@@ -334,10 +427,15 @@ def _grid_edges(mask, axis, ratio):
     return [0.0, *interior, 1.0]
 
 
-def _cells(table, h_bar_ratio, v_bar_ratio):
+def _table_grid(table, h_bar_ratio, v_bar_ratio):
     h_lines, v_lines = _line_masks(table)
     xs = _grid_edges(v_lines, axis=0, ratio=v_bar_ratio)
     ys = _grid_edges(h_lines, axis=1, ratio=h_bar_ratio)
+    return xs, ys
+
+
+def _cells(table, h_bar_ratio, v_bar_ratio):
+    xs, ys = _table_grid(table, h_bar_ratio, v_bar_ratio)
     return [(x0, y0, x1, y1) for y0, y1 in zip(ys, ys[1:]) for x0, x1 in zip(xs, xs[1:])]
 
 

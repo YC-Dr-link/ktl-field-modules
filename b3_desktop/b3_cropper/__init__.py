@@ -3,9 +3,9 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from .doc_cropper import delete_preset, list_presets, save_preset
+    from .doc_cropper import delete_preset, inspect_crop_before_ai, list_presets, save_preset
 
-__all__ = ["list_presets", "save_preset", "delete_preset"]
+__all__ = ["list_presets", "save_preset", "delete_preset", "inspect_crop_before_ai"]
 
 
 def __getattr__(name: str):

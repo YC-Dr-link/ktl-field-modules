@@ -8,8 +8,8 @@ from typing import Literal, TypeAlias
 
 from b3_cropper.contracts import (
     ApprovalCatalogEntry, B3Error, ConvertMode, DeviceRecord, ExamSessionReadResult, ExamTarget,
-    ExportRow, IngestPageResult, MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, SafeImage,
-    ValueEdit, ValueStatus,
+    ExportRow, IngestPageResult, MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, PreAICheckResult,
+    SafeImage, ValueEdit, ValueStatus,
 )
 
 from .protocols import DeviceRepository, DocCropper, Exporter, LocalOCREngine, PhotoMasker, VisionAIClient
@@ -132,22 +132,44 @@ class ExamController:
                                     field_crops={key: key_crop.png_bytes}, field_statuses={key: status})
         return self._ingest_new(bundle, key, serial, status)
 
+    def _pre_ai_check(
+        self, png_bytes: bytes, *, kind: Literal["date_column", "field"] = "field",
+    ) -> PreAICheckResult:
+        if hasattr(self._cropper, "inspect_crop_before_ai"):
+            return self._cropper.inspect_crop_before_ai(png_bytes, kind=kind)
+        return PreAICheckResult("pass")
+
     def _read_new_fields(
-        self, bundle: PageCropBundle, key: str,
+        self, bundle: PageCropBundle, key: str, warnings: list[str],
     ) -> tuple[dict[str, str], dict[str, ValueStatus], list[str]]:
         fields = self._ocr.read_crops(bundle.local_crops, exclude={key})
+        ai_crops = bundle.ai_crops
         acquisition = next((c for c in bundle.local_crops if c.field_key == "acquisition_date"), None)
         if acquisition is not None:
             raw, status = fields.get("acquisition_date", ("", "needs_check"))
             if status != "auto" or _normalized_day(raw) is None:
                 png = acquisition.png_bytes
                 image = SafeImage(f"acquisition_date_p{bundle.page_index}", png, hashlib.sha256(png).hexdigest())
-                fields["acquisition_date"] = self._vision.read_field_crop(image, "acquisition_date")
+                ai_crops = (image, *ai_crops)
 
         statuses: dict[str, ValueStatus] = {crop.field_key: "needs_check" for crop in bundle.local_crops}
         past_dates = []
-        for crop in bundle.ai_crops:
+        for crop in ai_crops:
             field_key = re.sub(r"_p\d+$", "", crop.tag)
+            gate = self._pre_ai_check(
+                crop.clean_png_bytes, kind="date_column" if field_key == "past_dates" else "field",
+            )
+            if field_key == "past_dates" and gate.status == "blank":
+                statuses.setdefault(field_key, "auto")
+                continue
+            if gate.status != "pass":
+                if gate.status == "blocked" and "AI_CROP_BLOCKED" not in warnings:
+                    warnings.append("AI_CROP_BLOCKED")
+                if field_key == "past_dates":
+                    statuses[field_key] = "needs_check"
+                else:
+                    fields[field_key] = ("", "needs_check")
+                continue
             if field_key == "past_dates":
                 try:
                     rows = self._vision.read_past_dates(crop)
@@ -179,9 +201,9 @@ class ExamController:
     def _ingest_new(
         self, bundle: PageCropBundle, key: str, serial: str, serial_status: ValueStatus,
     ) -> IngestPageResult:
-        values, statuses, past_dates = self._read_new_fields(bundle, key)
-        statuses[key] = serial_status
         warnings = list(bundle.warnings)
+        values, statuses, past_dates = self._read_new_fields(bundle, key, warnings)
+        statuses[key] = serial_status
         if serial_status != "auto":
             warnings.append("SERIAL_NEEDS_CHECK")
         if statuses.get("past_dates") == "needs_check":

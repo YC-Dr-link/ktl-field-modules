@@ -6,7 +6,7 @@ from typing import Literal, Protocol, runtime_checkable
 
 from b3_cropper.contracts import (
     ApprovalCatalogEntry, ConvertMode, DeviceRecord, ExamTarget, ExportRow, LocalCrop, MaskedBatch,
-    ModelSpec, PageCropBundle, PhotoValue, SafeImage, ValueEdit, ValueStatus,
+    ModelSpec, PageCropBundle, PhotoValue, PreAICheckResult, SafeImage, ValueEdit, ValueStatus,
 )
 
 
@@ -16,6 +16,10 @@ class DocCropper(Protocol):
         self, input_path: str | Path, preset_path: str | Path | None = None,
         *, user_dir: str | Path | None = None,
     ) -> list[PageCropBundle]: ...
+
+    def inspect_crop_before_ai(
+        self, png_bytes: bytes, *, kind: Literal["date_column", "field"] = "field",
+    ) -> PreAICheckResult: ...
 
     def detect_cells_for_editor(
         self, source: str | Path, *, page_index: int = 0, preset_path: str | Path | None = None,

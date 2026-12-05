@@ -4,10 +4,11 @@ import hashlib
 import json
 from contextlib import closing
 from dataclasses import asdict, replace
+from io import BytesIO
 from pathlib import Path
 import sqlite3
 import sys
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
@@ -18,7 +19,8 @@ import b3_controller
 from b3_controller import ControllerError, ExamController
 from b3_cropper import doc_cropper, photo_masker
 from b3_cropper.contracts import (
-    DEFAULT_GENERIC_SPEC, B3Error, DeviceRecord, MaskedBatch, PhotoValue, SafeImage, ValueEdit,
+    DEFAULT_GENERIC_SPEC, B3Error, DeviceRecord, LocalCrop, MaskedBatch, PageCropBundle, PhotoValue,
+    SafeImage, ValueEdit,
 )
 from b3_device_db import SQLiteDeviceRepository
 from b3_exporter import CsvTxtExporter
@@ -175,6 +177,87 @@ def photo_controller(repo, transport):
         cropper=doc_cropper, ocr=Mock(), repo=repo, masker=photo_masker,
         vision=AdapterVisionAI(transport, policy=HarnessPolicy(max_retries=0)), exporter=CsvTxtExporter(),
     )
+
+
+@pytest.fixture
+def gate_controller(photo_controller, monkeypatch):
+    monkeypatch.setattr(photo_controller, "_cropper", Mock(wraps=doc_cropper))
+    monkeypatch.setattr(photo_controller, "_vision", Mock(wraps=photo_controller._vision))
+    return photo_controller
+
+
+def _gate_png(*, stamp=False):
+    image = Image.new("RGB", (80, 40), "white")
+    if stamp:
+        ImageDraw.Draw(image).ellipse((20, 8, 44, 32), fill="red")
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(("history_stamp", "field", "field_stamp", "warnings"), [
+    pytest.param(False, None, False, (), id="brand-new-empty-history"),
+    pytest.param(True, None, False, ("AI_CROP_BLOCKED", "PAST_DATES_NEEDS_CHECK"), id="stamped-history"),
+    pytest.param(False, "acquisition_date", True, ("AI_CROP_BLOCKED", "FIELD_NEEDS_CHECK"), id="stamped-acquisition"),
+    pytest.param(False, "acquisition_date", False, ("FIELD_NEEDS_CHECK",), id="blank-acquisition"),
+    pytest.param(False, "note", False, ("FIELD_NEEDS_CHECK",), id="blank-custom-field"),
+    pytest.param(False, "note", True, ("AI_CROP_BLOCKED", "FIELD_NEEDS_CHECK"), id="stamped-custom-field"),
+    pytest.param(True, "note", True, ("AI_CROP_BLOCKED", "PAST_DATES_NEEDS_CHECK", "FIELD_NEEDS_CHECK"),
+                 id="stamped-history-and-custom-field"),
+])
+def test_pre_ai_gate_skips_vision(gate_controller, transport, repo, history_stamp, field, field_stamp, warnings):
+    controller = gate_controller
+    history_png = _gate_png(stamp=history_stamp)
+    field_png = _gate_png(stamp=field_stamp)
+    local = tuple(LocalCrop(key, field_png, (0, 0, 1, 1)) for key in KEYS)
+    serial = next(c for c in local if c.field_key == "serial_no")
+    readings = {key: (getattr(DEVICE, key), "auto") for key in KEYS if key != serial.field_key}
+    history = SafeImage("past_dates_p0", history_png, hashlib.sha256(history_png).hexdigest())
+    crops = [history]
+    inspections = [call(history_png, kind="date_column")]
+    if field == "acquisition_date":
+        readings[field] = ("?", "needs_check")
+        inspections.insert(0, call(field_png, kind="field"))
+    elif field:
+        crops.append(SafeImage(f"{field}_p0", field_png, hashlib.sha256(field_png).hexdigest()))
+        inspections.append(call(field_png, kind="field"))
+    controller._cropper.crop_document.return_value = [PageCropBundle(0, serial, local, tuple(crops))]
+    controller._ocr.read_crops.side_effect = [{"serial_no": (DEVICE.serial_no, "auto")}, readings]
+
+    result, = controller.ingest_pdf("synthetic.pdf")
+
+    assert controller._cropper.inspect_crop_before_ai.call_args_list == inspections
+    assert controller._vision.mock_calls == []
+    transport.assert_not_called()
+    assert result.warnings == warnings
+    assert result.past_dates == ()
+    assert result.record.first_exam_date is None and result.record.last_exam_date is None
+    assert result.field_statuses["past_dates"] == ("needs_check" if history_stamp else "auto")
+    if field:
+        assert result.field_statuses[field] == "needs_check"
+        if field == "acquisition_date":
+            assert result.record.acquisition_date == ""
+        else:
+            assert result.record.extra_fields[field] == ""
+    if warnings:
+        assert result.status == "needs_check" and not repo.exists(DEVICE.serial_no)
+    else:
+        assert result.status == "registered_new"
+        assert repo.lookup_for_exam(DEVICE.serial_no)[0] == result.record
+
+
+def test_layout_mismatch_stops_before_ocr_and_vision(gate_controller, transport):
+    controller = gate_controller
+    controller._cropper.crop_document.return_value = [PageCropBundle(0, None, (), (), ("TABLE_LAYOUT_MISMATCH",))]
+
+    result, = controller.ingest_pdf("synthetic.pdf")
+
+    assert result.status == "needs_check"
+    assert result.warnings == ("TABLE_LAYOUT_MISMATCH",)
+    controller._ocr.read_crops.assert_not_called()
+    controller._cropper.inspect_crop_before_ai.assert_not_called()
+    assert controller._vision.mock_calls == []
+    transport.assert_not_called()
 
 
 def screen_response(screen_type, raw_value):
