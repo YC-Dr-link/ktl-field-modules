@@ -13,11 +13,16 @@ from b3_cropper.contracts import (
     DEFAULT_GENERIC_SPEC,
     ApprovalCatalogEntry,
     B3Error,
+    ChunkReviewItem,
     DeviceCategory,
     DeviceRecord,
     ExamTarget,
+    HumanCorrectionRecord,
+    LcdExamSummaryRow,
     ModelSpec,
     ScreenRule,
+    TemplateFieldSpec,
+    TemplateSpec,
     ValueEdit,
 )
 
@@ -59,9 +64,43 @@ CREATE TABLE IF NOT EXISTS exam_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT, device_id INTEGER NOT NULL REFERENCES devices(id),
     exam_date TEXT NOT NULL, photo_first TEXT NOT NULL, values_json TEXT NOT NULL,
     sha256_json TEXT NOT NULL, created_at TEXT NOT NULL,
-    edits_json TEXT NOT NULL DEFAULT '[]'
+    edits_json TEXT NOT NULL DEFAULT '[]', session_uuid TEXT,
+    export_state TEXT NOT NULL DEFAULT 'exported'
 );
 """
+
+_LCD_SCHEMA = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_logs_session_uuid ON exam_logs(session_uuid)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_logs_id_device ON exam_logs(id, device_id)",
+    """CREATE TABLE IF NOT EXISTS serial_templates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_id INTEGER NOT NULL REFERENCES devices(id),
+        template_key TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+        panel_mode TEXT NOT NULL CHECK (panel_mode IN ('mono_lcd','tft_inner_white')),
+        canon_w INTEGER NOT NULL, canon_h INTEGER NOT NULL, fields_json TEXT NOT NULL,
+        ref_flat_png BLOB, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        UNIQUE(device_id, template_key)
+    )""",
+    """CREATE TABLE IF NOT EXISTS exam_chunk_readings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        exam_log_id INTEGER NOT NULL, device_id INTEGER NOT NULL, photo_index INTEGER NOT NULL,
+        template_key TEXT NOT NULL, template_revision INTEGER NOT NULL, field_key TEXT NOT NULL,
+        source_sha256 TEXT NOT NULL, lcd_box_ltrb_json TEXT NOT NULL,
+        rot_cw INTEGER NOT NULL CHECK (rot_cw IN (0,90,180,270)),
+        gate_verdict TEXT NOT NULL CHECK (gate_verdict IN (
+            'pass','fail_ghost_or_faded','fail_blur_smear','fail_glare_or_cutoff','fail_format','unverified')),
+        ai_raw_value TEXT, final_value TEXT,
+        review_action TEXT NOT NULL CHECK (review_action IN ('auto_confirmed','force_approved','edited','excluded')),
+        exclude_reason TEXT NOT NULL DEFAULT '', chunk_png BLOB NOT NULL,
+        UNIQUE(exam_log_id, photo_index, field_key),
+        FOREIGN KEY(exam_log_id, device_id) REFERENCES exam_logs(id, device_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS human_corrections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chunk_reading_id INTEGER NOT NULL UNIQUE REFERENCES exam_chunk_readings(id),
+        wrong_value TEXT NOT NULL, fixed_value TEXT NOT NULL, gate_verdict TEXT NOT NULL, created_at TEXT NOT NULL
+    )""",
+)
 
 _FLOW = ScreenRule("alicat", "LPM", "number")
 _SEEDS = (
@@ -296,6 +335,59 @@ def _string_map(value):
     return isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
 
 
+def _finite_box(box):
+    return (isinstance(box, (tuple, list)) and len(box) == 4
+            and all(type(v) in (int, float) and -float("inf") < v < float("inf") for v in box))
+
+
+def _validate_template(serial_no, template):
+    if not (isinstance(template, TemplateSpec) and _nonblank(serial_no) and _nonblank(template.template_key)
+            and template.panel_mode in ("mono_lcd", "tft_inner_white")
+            and type(template.canon_w) is int and template.canon_w >= 2
+            and type(template.canon_h) is int and template.canon_h >= 2
+            and type(template.revision) is int and isinstance(template.fields, (tuple, list))
+            and (template.ref_flat_png is None or isinstance(template.ref_flat_png, bytes))):
+        raise DatabaseError("INVALID_TEMPLATE", "잘못된 LCD 템플릿")
+    keys = set()
+    for field in template.fields:
+        if not (isinstance(field, TemplateFieldSpec) and _nonblank(field.field_key)
+                and field.field_key not in keys and _nonblank(field.label) and _finite_box(field.rel_box)
+                and field.convert in ("number", "x1000") and isinstance(field.format_regex, str)
+                and type(field.export_csv) is bool and type(field.export_order) is int
+                and type(field.caution_count) is int and field.caution_count >= 0):
+            raise DatabaseError("INVALID_TEMPLATE", "잘못된 LCD 필드")
+        left, top, right, bottom = field.rel_box
+        if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
+            raise DatabaseError("INVALID_TEMPLATE", "잘못된 LCD 필드 좌표")
+        try:
+            re.compile(field.format_regex)
+        except (re.error, OverflowError, RecursionError) as exc:
+            raise DatabaseError("INVALID_TEMPLATE", "잘못된 LCD 필드 정규식") from exc
+        keys.add(field.field_key)
+
+
+def _template(row):
+    fields = []
+    for field in json.loads(row["fields_json"]):
+        field["rel_box"] = tuple(field["rel_box"])
+        fields.append(TemplateFieldSpec(**field))
+    return TemplateSpec(row["template_key"], row["panel_mode"], row["canon_w"], row["canon_h"],
+                        tuple(fields), row["revision"], row["ref_flat_png"])
+
+
+def _validate_chunk(chunk):
+    if not isinstance(chunk, ChunkReviewItem):
+        raise DatabaseError("INVALID_RECORD", "잘못된 LCD 판독 항목")
+    if chunk.review_action not in ("auto_confirmed", "force_approved", "edited", "excluded"):
+        raise DatabaseError("UNRESOLVED_CHUNKS", "확정되지 않은 LCD 판독 항목")
+    if chunk.review_action == "excluded" and not _nonblank(chunk.exclude_reason):
+        raise DatabaseError("MISSING_EXCLUDE_REASON", "제외 사유가 필요함")
+    if not (isinstance(chunk.chunk_png_bytes, bytes) and chunk.chunk_png_bytes
+            and isinstance(chunk.source_sha256, str) and re.fullmatch(r"[0-9A-Fa-f]{64}", chunk.source_sha256)
+            and _finite_box(chunk.lcd_box_ltrb) and type(chunk.rot_cw) is int and chunk.rot_cw in (0, 90, 180, 270)):
+        raise DatabaseError("INVALID_RECORD", "잘못된 LCD 이미지, 해시 또는 좌표")
+
+
 def _valid_rule(rule):
     if not isinstance(rule, ScreenRule) or not (_nonblank(rule.screen_type) and _nonblank(rule.target_label)):
         return False
@@ -322,6 +414,12 @@ class SQLiteDeviceRepository:
                 columns = {row["name"] for row in self._db.execute("PRAGMA table_info(exam_logs)")}
                 if "edits_json" not in columns:
                     self._db.execute("ALTER TABLE exam_logs ADD COLUMN edits_json TEXT NOT NULL DEFAULT '[]'")
+                if "session_uuid" not in columns:
+                    self._db.execute("ALTER TABLE exam_logs ADD COLUMN session_uuid TEXT")
+                if "export_state" not in columns:
+                    self._db.execute("ALTER TABLE exam_logs ADD COLUMN export_state TEXT NOT NULL DEFAULT 'exported'")
+                for statement in _LCD_SCHEMA:
+                    self._db.execute(statement)
                 self._db.executemany(
                     "INSERT OR IGNORE INTO model_specs(model_code, category, screen_rules_json, updated_at) "
                     "VALUES (?, ?, ?, ?)",
@@ -420,8 +518,84 @@ class SQLiteDeviceRepository:
         return self._db.execute("SELECT 1 FROM devices WHERE serial_no=?", (serial_no.strip(),)).fetchone() is not None
 
     def _device_by_serial(self, clean_serial: str) -> DeviceRecord | None:
-        row = self._db.execute("SELECT * FROM devices WHERE serial_no=?", (clean_serial,)).fetchone()
+        row = self._device_row(clean_serial)
         return _record(row) if row else None
+
+    def _device_row(self, serial):
+        return self._db.execute("SELECT * FROM devices WHERE serial_no=?", (serial,)).fetchone()
+
+    def _ensure_device_row(self, serial, default_model_code="UNREGISTERED"):
+        row = self._device_row(serial)
+        if row is not None:
+            return row
+        now = _now()
+        self._db.execute("""
+            INSERT INTO devices(serial_no, model_code, device_name, maker, approval_no, approval_date,
+                                acquisition_date, created_at, updated_at)
+            VALUES (?, ?, '', '', '', '', '', ?, ?)
+        """, (serial, default_model_code.strip() or "UNREGISTERED", now, now))
+        return self._device_row(serial)
+
+    def ensure_device(self, serial_no: str, *, default_model_code: str = "UNREGISTERED") -> DeviceRecord:
+        if not _nonblank(serial_no):
+            raise DatabaseError("INVALID_RECORD", "일련번호가 비어 있음")
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            return _record(self._ensure_device_row(serial_no.strip(), default_model_code))
+
+    def list_serial_templates(self, serial_no: str) -> list[TemplateSpec]:
+        rows = self._db.execute("""
+            SELECT t.* FROM serial_templates t JOIN devices d ON d.id=t.device_id
+            WHERE d.serial_no=? ORDER BY t.id
+        """, (serial_no.strip(),))
+        return [_template(row) for row in rows]
+
+    def upsert_serial_template(self, serial_no: str, template: TemplateSpec, *,
+                               bump_revision_on_change: bool = True) -> TemplateSpec:
+        _validate_template(serial_no, template)
+        fields_json = _json([asdict(field) for field in template.fields])
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            device_id = self._ensure_device_row(serial_no.strip())["id"]
+            key = (device_id, template.template_key)
+            previous = self._db.execute("""
+                SELECT revision, panel_mode, canon_w, canon_h, fields_json
+                FROM serial_templates WHERE device_id=? AND template_key=?
+            """, key).fetchone()
+            revision = max(1, template.revision)
+            if previous is not None:
+                revision = previous["revision"]
+                old_fields = json.loads(previous["fields_json"])
+                old_boxes = {f["field_key"]: tuple(f["rel_box"]) for f in old_fields}
+                if bump_revision_on_change and (
+                    previous["panel_mode"] != template.panel_mode or previous["canon_w"] != template.canon_w
+                    or previous["canon_h"] != template.canon_h
+                    or old_boxes != {f.field_key: tuple(f.rel_box) for f in template.fields}
+                ):
+                    revision += 1
+            now = _now()
+            self._db.execute("""
+                INSERT INTO serial_templates(device_id, template_key, revision, panel_mode, canon_w, canon_h,
+                                             fields_json, ref_flat_png, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id, template_key) DO UPDATE SET
+                    revision=excluded.revision, panel_mode=excluded.panel_mode, canon_w=excluded.canon_w,
+                    canon_h=excluded.canon_h, fields_json=excluded.fields_json,
+                    ref_flat_png=coalesce(excluded.ref_flat_png, serial_templates.ref_flat_png),
+                    updated_at=excluded.updated_at
+            """, (*key, revision, template.panel_mode, template.canon_w, template.canon_h, fields_json,
+                  template.ref_flat_png, now, now))
+            saved = self._db.execute("SELECT * FROM serial_templates WHERE device_id=? AND template_key=?", key)
+            return _template(saved.fetchone())
+
+    def delete_serial_template(self, serial_no: str, template_key: str) -> None:
+        with self._db:
+            deleted = self._db.execute("""
+                DELETE FROM serial_templates WHERE device_id=(SELECT id FROM devices WHERE serial_no=?)
+                    AND template_key=?
+            """, (serial_no.strip(), template_key))
+            if not deleted.rowcount:
+                raise DatabaseError("TEMPLATE_NOT_FOUND", "템플릿을 찾을 수 없음")
 
     def _exact_model_spec(self, model_code: str) -> ModelSpec | None:
         row = self._db.execute("SELECT * FROM model_specs WHERE model_code=?", (model_code,)).fetchone()
@@ -594,7 +768,128 @@ class SQLiteDeviceRepository:
                 VALUES (?, ?, ?, ?, ?, ?, ?)
             """, (row["id"], day, photo_first, _json(values), _json(sha256_by_name),
                   _json([asdict(edit) for edit in edits]), now))
-            self._db.execute("""
-                UPDATE devices SET first_exam_date=min(coalesce(first_exam_date, :day), :day),
-                    last_exam_date=max(coalesce(last_exam_date, :day), :day), updated_at=:now WHERE id=:id
-            """, {"day": day, "now": now, "id": row["id"]})
+            self._update_exam_dates(row["id"], day, now)
+
+    def _update_exam_dates(self, device_id, day, now):
+        self._db.execute("""
+            UPDATE devices SET first_exam_date=min(coalesce(first_exam_date, :day), :day),
+                last_exam_date=max(coalesce(last_exam_date, :day), :day), updated_at=:now WHERE id=:id
+        """, {"day": day, "now": now, "id": device_id})
+
+    def _increment_caution(self, device_id, template_key, field_key):
+        row = self._db.execute("""
+            SELECT id, fields_json FROM serial_templates WHERE device_id=? AND template_key=?
+        """, (device_id, template_key)).fetchone()
+        if row is None:
+            return
+        fields = json.loads(row["fields_json"])
+        for field in fields:
+            if field["field_key"] == field_key:
+                field["caution_count"] += 1
+                self._db.execute("UPDATE serial_templates SET fields_json=?, updated_at=? WHERE id=?",
+                                 (_json(fields), _now(), row["id"]))
+                return
+
+    def finalize_lcd_exam(
+        self, *, session_uuid: str, serial_no: str, exam_date: str, photo_first: str,
+        formatted_values: Sequence[str], sha256_by_name: dict[str, str], chunks: Sequence[ChunkReviewItem],
+        ensure_unregistered: bool = True,
+    ) -> tuple[int, str | None, DeviceRecord]:
+        day = _date_from_match(_DATE.fullmatch(exam_date.strip())) if isinstance(exam_date, str) else ""
+        if not (day and _nonblank(session_uuid) and _nonblank(serial_no) and isinstance(photo_first, str)
+                and isinstance(formatted_values, (list, tuple)) and all(isinstance(v, str) for v in formatted_values)
+                and _string_map(sha256_by_name) and isinstance(chunks, Sequence)
+                and not isinstance(chunks, (str, bytes, bytearray))):
+            raise DatabaseError("INVALID_RECORD", "잘못된 LCD 검사 기록")
+        chunks = tuple(chunks)
+        for chunk in chunks:
+            _validate_chunk(chunk)
+        serial = serial_no.strip()
+        session = session_uuid.strip()
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            existing = self._db.execute("SELECT id, device_id FROM exam_logs WHERE session_uuid=?", (session,)).fetchone()
+            if existing is not None:
+                device = self._db.execute("SELECT * FROM devices WHERE id=?", (existing["device_id"],)).fetchone()
+                if device["serial_no"] != serial:
+                    raise DatabaseError("SESSION_CONFLICT", "다른 기기에 저장된 검사 세션")
+                return existing["id"], None, _record(device)
+
+            device = self._ensure_device_row(serial) if ensure_unregistered else self._device_row(serial)
+            if device is None:
+                raise DatabaseError("DEVICE_NOT_FOUND", "기기를 찾을 수 없음")
+            device_id = device["id"]
+            prev_last_exam_date = device["last_exam_date"]
+            now = _now()
+            edits = [asdict(ValueEdit(c.photo_index, c.ai_raw_value, c.final_value, now))
+                     for c in chunks if c.review_action == "edited"]
+            exam_log_id = self._db.execute("""
+                INSERT INTO exam_logs(device_id, exam_date, photo_first, values_json, sha256_json, edits_json,
+                                      created_at, session_uuid, export_state)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'export_pending')
+            """, (device_id, day, photo_first, _json(formatted_values), _json(sha256_by_name),
+                  _json(edits), now, session)).lastrowid
+            for c in chunks:
+                reading_id = self._db.execute("""
+                    INSERT INTO exam_chunk_readings(exam_log_id, device_id, photo_index, template_key,
+                        template_revision, field_key, source_sha256, lcd_box_ltrb_json, rot_cw, gate_verdict,
+                        ai_raw_value, final_value, review_action, exclude_reason, chunk_png)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (exam_log_id, device_id, c.photo_index, c.template_key, c.template_revision, c.field_key,
+                      c.source_sha256, _json(c.lcd_box_ltrb), c.rot_cw, c.gate_verdict, c.ai_raw_value,
+                      c.final_value, c.review_action, c.exclude_reason, sqlite3.Binary(c.chunk_png_bytes))).lastrowid
+                if c.review_action == "edited" and c.ai_raw_value != c.final_value:
+                    self._db.execute("""
+                        INSERT INTO human_corrections(chunk_reading_id, wrong_value, fixed_value, gate_verdict, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                    """, (reading_id, c.ai_raw_value, c.final_value, c.gate_verdict, now))
+                    self._increment_caution(device_id, c.template_key, c.field_key)
+            self._update_exam_dates(device_id, day, now)
+            return exam_log_id, prev_last_exam_date, _record(self._device_row(serial))
+
+    def mark_exam_exported(self, exam_log_id: int) -> None:
+        with self._db:
+            changed = self._db.execute("UPDATE exam_logs SET export_state='exported' WHERE id=?", (exam_log_id,))
+            if not changed.rowcount:
+                raise DatabaseError("EXAM_LOG_NOT_FOUND", "검사 기록을 찾을 수 없음")
+
+    def list_lcd_exam_summaries(self, serial_no: str = "") -> list[LcdExamSummaryRow]:
+        query = """
+            SELECT l.id, l.session_uuid, d.serial_no, l.exam_date, l.photo_first, l.export_state, l.values_json
+            FROM exam_logs l JOIN devices d ON d.id=l.device_id
+        """
+        serial = serial_no.strip()
+        if serial:
+            query += " WHERE d.serial_no=?"
+        rows = self._db.execute(query + " ORDER BY l.exam_date DESC, l.id DESC", (serial,) if serial else ())
+        return [LcdExamSummaryRow(row["id"], row["session_uuid"], row["serial_no"], row["exam_date"],
+                                  row["photo_first"], row["export_state"], tuple(json.loads(row["values_json"])))
+                for row in rows]
+
+    def list_exam_chunks_metadata(self, exam_log_id: int) -> list[dict[str, object]]:
+        rows = self._db.execute("""
+            SELECT id, photo_index, template_key, template_revision, field_key, gate_verdict, ai_raw_value,
+                   final_value, review_action, exclude_reason, rot_cw, lcd_box_ltrb_json, source_sha256
+            FROM exam_chunk_readings WHERE exam_log_id=? ORDER BY photo_index, id
+        """, (exam_log_id,))
+        return [dict(row) for row in rows]
+
+    def get_chunk_png(self, chunk_reading_id: int) -> bytes:
+        row = self._db.execute("SELECT chunk_png FROM exam_chunk_readings WHERE id=?", (chunk_reading_id,)).fetchone()
+        if row is None:
+            raise DatabaseError("CHUNK_NOT_FOUND", "LCD 판독 이미지를 찾을 수 없음")
+        return row["chunk_png"]
+
+    def list_human_corrections(self, serial_no: str = "") -> list[HumanCorrectionRecord]:
+        query = """
+            SELECT h.id, h.chunk_reading_id, h.wrong_value, h.fixed_value, h.gate_verdict, h.created_at
+            FROM human_corrections h
+        """
+        serial = serial_no.strip()
+        if serial:
+            query += """
+                JOIN exam_chunk_readings c ON c.id=h.chunk_reading_id
+                JOIN devices d ON d.id=c.device_id WHERE d.serial_no=?
+            """
+        rows = self._db.execute(query + " ORDER BY h.id", (serial,) if serial else ())
+        return [HumanCorrectionRecord(**row) for row in rows]

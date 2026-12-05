@@ -5,8 +5,10 @@ from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
 from b3_cropper.contracts import (
-    ApprovalCatalogEntry, ConvertMode, DeviceRecord, ExamTarget, ExportRow, LocalCrop, MaskedBatch,
-    ModelSpec, PageCropBundle, PhotoValue, PreAICheckResult, SafeImage, ValueEdit, ValueStatus,
+    ApprovalCatalogEntry, ChunkReviewItem, ConvertMode, DeviceRecord, ExamTarget, ExportRow,
+    FieldChunk, GateVerdict, HumanCorrectionRecord, LcdExamSummaryRow, LocalCrop, MaskedBatch,
+    ModelSpec, PageCropBundle, PanelMode, PhotoValue, PreAICheckResult, SafeImage, Stage1Result,
+    TemplateSpec, TileSheetBundle, ValueEdit, ValueStatus,
 )
 
 
@@ -101,3 +103,65 @@ class Exporter(Protocol):
         self, rows: list[ExportRow], out_path: str | Path, *,
         fmt: Literal["csv", "txt"] = "csv", encoding: Literal["utf-8-sig", "cp949"] = "utf-8-sig",
     ) -> Path: ...
+
+
+@runtime_checkable
+class Stage1Extractor(Protocol):
+    def extract_photos(
+        self, photos: Sequence[SafeImage], templates: Sequence[TemplateSpec] = (),
+    ) -> list[Stage1Result]: ...
+
+
+@runtime_checkable
+class Stage2CpuProcessor(Protocol):
+    def extract_lcd_panel(
+        self, photo: SafeImage, stage1: Stage1Result, *, panel_mode: PanelMode = "mono_lcd",
+        canon_wh: tuple[int, int] | None = None,
+    ) -> tuple[bytes, str]: ...
+
+    def slice_chunks(
+        self, photo: SafeImage, stage1: Stage1Result, template: TemplateSpec,
+    ) -> tuple[FieldChunk, ...]: ...
+
+
+@runtime_checkable
+class TileRenderer(Protocol):
+    def compose_e1_tile_sheets(
+        self, chunks: Sequence[FieldChunk], *, max_slots_per_sheet: int = 9, cols: int = 3,
+    ) -> tuple[TileSheetBundle, ...]: ...
+
+    def render_color_svd_diag_png(self, chunk_png_bytes: bytes) -> bytes: ...
+
+
+@runtime_checkable
+class Stage3QualityGate(Protocol):
+    def evaluate_sheets(self, sheets: Sequence[TileSheetBundle]) -> dict[str, GateVerdict]: ...
+
+
+@runtime_checkable
+class LcdDeviceRepository(DeviceRepository, Protocol):
+    def ensure_device(self, serial_no: str, *, default_model_code: str = "UNREGISTERED") -> DeviceRecord: ...
+
+    def list_serial_templates(self, serial_no: str) -> list[TemplateSpec]: ...
+
+    def upsert_serial_template(
+        self, serial_no: str, template: TemplateSpec, *, bump_revision_on_change: bool = True,
+    ) -> TemplateSpec: ...
+
+    def delete_serial_template(self, serial_no: str, template_key: str) -> None: ...
+
+    def finalize_lcd_exam(
+        self, *, session_uuid: str, serial_no: str, exam_date: str, photo_first: str,
+        formatted_values: Sequence[str], sha256_by_name: dict[str, str], chunks: Sequence[ChunkReviewItem],
+        ensure_unregistered: bool = True,
+    ) -> tuple[int, str | None, DeviceRecord]: ...
+
+    def mark_exam_exported(self, exam_log_id: int) -> None: ...
+
+    def list_lcd_exam_summaries(self, serial_no: str = "") -> list[LcdExamSummaryRow]: ...
+
+    def list_exam_chunks_metadata(self, exam_log_id: int) -> list[dict[str, object]]: ...
+
+    def get_chunk_png(self, chunk_reading_id: int) -> bytes: ...
+
+    def list_human_corrections(self, serial_no: str = "") -> list[HumanCorrectionRecord]: ...

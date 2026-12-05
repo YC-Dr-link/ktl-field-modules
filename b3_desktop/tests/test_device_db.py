@@ -98,7 +98,8 @@ def test_ast_contract_isolation_and_stdlib_only():
     stdlib = {"sqlite3", "json", "re", "zipfile", "xml.etree.ElementTree", "datetime", "difflib",
               "pathlib", "typing", "dataclasses"}
     contracts = {"ApprovalCatalogEntry", "B3Error", "DEFAULT_GENERIC_SPEC", "DeviceCategory",
-                 "DeviceRecord", "ExamTarget", "ModelSpec", "ScreenRule", "SpecMode", "ValueEdit"}
+                 "DeviceRecord", "ExamTarget", "ModelSpec", "ScreenRule", "SpecMode", "ValueEdit",
+                 "ChunkReviewItem", "HumanCorrectionRecord", "LcdExamSummaryRow", "TemplateFieldSpec", "TemplateSpec"}
     for path in package.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
             if isinstance(node, ast.Import):

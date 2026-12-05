@@ -11,6 +11,28 @@ ConvertMode = Literal["number", "x1000"]
 DeviceCategory = Literal["sampling", "dust", "generic"]
 SpecMode = Literal["enum_locked", "open_discovery"]
 PreAICheckStatus = Literal["pass", "blank", "blocked"]
+PanelMode = Literal["mono_lcd", "tft_inner_white"]
+TextTopDirection = Literal["top", "right", "bottom", "left"]
+RotationCW = Literal[0, 90, 180, 270]
+DefectType = Literal["none", "ghost_or_faded", "blur_smear", "glare_or_cutoff"]
+GateVerdictCode = Literal[
+    "pass",
+    "fail_ghost_or_faded",
+    "fail_blur_smear",
+    "fail_glare_or_cutoff",
+    "fail_format",
+    "unverified",
+]
+ReviewAction = Literal["pending", "auto_confirmed", "force_approved", "edited", "excluded"]
+ExportState = Literal["export_pending", "exported"]
+Stage3EnginePreset = Literal["sol_medium", "gemini_flash_low"]
+
+DIRECTION_TO_ROT_CW: dict[str, RotationCW] = {
+    "top": 0,
+    "right": 270,
+    "bottom": 180,
+    "left": 90,
+}
 
 
 @dataclass(frozen=True)
@@ -178,6 +200,116 @@ class ExportRow:
     record: DeviceRecord | None
     formatted_values: tuple[str, ...]
     prev_exam_override: str | None = None
+
+
+@dataclass(frozen=True)
+class TemplateFieldSpec:
+    field_key: str
+    label: str
+    rel_box: tuple[float, float, float, float]
+    format_regex: str = r"^[+-]?\d+(?:\.\d+)?$"
+    convert: ConvertMode = "number"
+    export_csv: bool = True
+    export_order: int = 0
+    caution_count: int = 0
+
+
+@dataclass(frozen=True)
+class TemplateSpec:
+    template_key: str
+    panel_mode: PanelMode = "mono_lcd"
+    canon_w: int = 640
+    canon_h: int = 400
+    fields: tuple[TemplateFieldSpec, ...] = ()
+    revision: int = 1
+    ref_flat_png: bytes | None = None
+
+
+@dataclass(frozen=True)
+class Stage1Result:
+    photo_index: int
+    screen_type: str
+    text_top_direction: TextTopDirection = "top"
+    rot_cw: RotationCW = 0
+    lcd_box_ltrb: tuple[float, float, float, float] | None = None
+    raw_values: tuple[tuple[str, str], ...] = ()
+    status: Literal["ok", "unknown", "discovery", "failed"] = "ok"
+    error_reason: str = ""
+
+    def values_dict(self) -> dict[str, str]:
+        return dict(self.raw_values)
+
+
+@dataclass(frozen=True)
+class FieldChunk:
+    chunk_id: str
+    photo_index: int
+    template_key: str
+    template_revision: int
+    field_key: str
+    chunk_png_bytes: bytes
+    source_sha256: str
+    lcd_box_ltrb: tuple[float, float, float, float]
+    rot_cw: RotationCW
+    flat_source: str = "rect"
+
+
+@dataclass(frozen=True)
+class TileSheetBundle:
+    sheet_id: str
+    sheet_png_bytes: bytes
+    slot_to_chunk_id: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    chunk_id: str
+    decision: Literal["PASS", "FAIL"]
+    defect_type: DefectType
+    verdict_code: GateVerdictCode
+
+
+@dataclass(frozen=True)
+class ChunkReviewItem:
+    photo_index: int
+    template_key: str
+    template_revision: int
+    field_key: str
+    source_sha256: str
+    lcd_box_ltrb: tuple[float, float, float, float]
+    rot_cw: RotationCW
+    chunk_png_bytes: bytes
+    diag_png_bytes: bytes = b""
+    ai_raw_value: str = ""
+    final_value: str = ""
+    gate_verdict: GateVerdictCode = "unverified"
+    status: Literal["auto", "needs_check", "resolved"] = "needs_check"
+    review_action: ReviewAction = "pending"
+    exclude_reason: str = ""
+    convert: ConvertMode = "number"
+    export_csv: bool = True
+    export_order: int = 0
+
+
+@dataclass(frozen=True)
+class LcdExamSummaryRow:
+    exam_log_id: int
+    session_uuid: str | None
+    serial_no: str
+    exam_date: str
+    photo_first: str
+    export_state: ExportState
+    values: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class HumanCorrectionRecord:
+    id: int
+    chunk_reading_id: int
+    wrong_value: str
+    fixed_value: str
+    gate_verdict: GateVerdictCode
+    created_at: str
 
 
 class B3Error(Exception):

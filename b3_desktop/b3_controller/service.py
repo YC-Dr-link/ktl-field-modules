@@ -4,15 +4,21 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
-from typing import Literal, TypeAlias
+from typing import TYPE_CHECKING, Literal, TypeAlias, cast
 
 from b3_cropper.contracts import (
     ApprovalCatalogEntry, B3Error, ConvertMode, DeviceRecord, ExamSessionReadResult, ExamTarget,
     ExportRow, IngestPageResult, MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, PreAICheckResult,
-    SafeImage, ValueEdit, ValueStatus,
+    SafeImage, TemplateSpec, TileSheetBundle, ValueEdit, ValueStatus,
 )
 
-from .protocols import DeviceRepository, DocCropper, Exporter, LocalOCREngine, PhotoMasker, VisionAIClient
+from .protocols import (
+    DeviceRepository, DocCropper, Exporter, LcdDeviceRepository, LocalOCREngine, PhotoMasker,
+    Stage1Extractor, Stage2CpuProcessor, Stage3QualityGate, TileRenderer, VisionAIClient,
+)
+
+if TYPE_CHECKING:
+    from .lcd_session import LcdExamSession
 
 NoticeFetcher = Callable[[str, float], str]
 ExamSession: TypeAlias = tuple[
@@ -91,6 +97,11 @@ class ExamController:
         self, *, cropper: DocCropper, ocr: LocalOCREngine, repo: DeviceRepository,
         masker: PhotoMasker, vision: VisionAIClient, exporter: Exporter,
         notice_fetcher: NoticeFetcher | None = None,
+        stage1: Stage1Extractor | None = None, stage2: Stage2CpuProcessor | None = None,
+        stage3: Stage3QualityGate | None = None,
+        compose_sheets: Callable[..., tuple[TileSheetBundle, ...]] | None = None,
+        render_diag_png: Callable[[bytes], bytes] | None = None,
+        tile_renderer: TileRenderer | None = None,
     ) -> None:
         self._cropper = cropper
         self._ocr = ocr
@@ -99,6 +110,46 @@ class ExamController:
         self._vision = vision
         self._exporter = exporter
         self._notice_fetcher = notice_fetcher
+        self._stage1 = stage1
+        self._stage2 = stage2
+        self._stage3 = stage3
+        if tile_renderer is None and isinstance(stage2, TileRenderer):
+            tile_renderer = stage2
+        if tile_renderer is not None:
+            if compose_sheets is None:
+                compose_sheets = tile_renderer.compose_e1_tile_sheets
+            if render_diag_png is None:
+                render_diag_png = tile_renderer.render_color_svd_diag_png
+        self._compose_sheets = compose_sheets
+        self._render_diag_png = render_diag_png
+
+    def list_serial_templates(self, serial_no: str) -> list[TemplateSpec]:
+        return cast(LcdDeviceRepository, self._repo).list_serial_templates(serial_no)
+
+    def save_serial_template(self, serial_no: str, template: TemplateSpec) -> TemplateSpec:
+        return cast(LcdDeviceRepository, self._repo).upsert_serial_template(serial_no, template)
+
+    def delete_serial_template(self, serial_no: str, template_key: str) -> None:
+        cast(LcdDeviceRepository, self._repo).delete_serial_template(serial_no, template_key)
+
+    def open_lcd_session(
+        self, serial_no: str, photo_paths: Sequence[str | Path], *,
+        mask_preset_path: str | Path | None = None, session_uuid: str | None = None, auto_run: bool = True,
+    ) -> "LcdExamSession":
+        from .lcd_session import LcdExamSession
+
+        if (self._stage1 is None or self._stage2 is None or self._stage3 is None
+                or self._compose_sheets is None or self._render_diag_png is None):
+            raise ControllerError("MISSING_LCD_COMPONENTS", "LCD 판독 단계와 타일 렌더러를 설정해 주세요.")
+        session = LcdExamSession(
+            serial_no, photo_paths, masker=self._masker, mask_preset_path=mask_preset_path,
+            session_uuid=session_uuid, repo=cast(LcdDeviceRepository, self._repo), exporter=self._exporter,
+            stage1=self._stage1, stage2=self._stage2, stage3=self._stage3,
+            compose_sheets=self._compose_sheets, render_diag_png=self._render_diag_png,
+        )
+        if auto_run:
+            session.run_pipeline()
+        return session
 
     def ingest_pdf(
         self, pdf_path: str | Path, preset: str | Path | None = None,

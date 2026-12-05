@@ -55,6 +55,8 @@ def test_ast_isolation_no_localcrop_and_no_network_imports():
     contracts = {
         "B3Error", "ConvertMode", "DEFAULT_GENERIC_SPEC", "ModelSpec", "PhotoValue",
         "SafeImage", "ScreenRule", "SpecMode", "ValueStatus",
+        "DIRECTION_TO_ROT_CW", "Stage1Result", "TemplateSpec", "DefectType", "GateVerdict",
+        "GateVerdictCode", "Stage3EnginePreset", "TileSheetBundle",
     }
     for path in package.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
@@ -71,7 +73,9 @@ def test_ast_isolation_no_localcrop_and_no_network_imports():
                     assert names <= allowed, path
                     continue
                 if node.level:
-                    assert node.level == 1 and node.module in {"client", "harness"}, path
+                    assert node.level == 1 and node.module in {
+                        "client", "harness", "lcd_stage1", "lcd_stage3_gate",
+                    }, path
                 elif node.module == "b3_cropper.contracts":
                     assert names <= contracts, path
                 else:
