@@ -15,6 +15,7 @@ from b3_cropper.contracts import (
     B3Error,
     DeviceCategory,
     DeviceRecord,
+    ExamTarget,
     ModelSpec,
     ScreenRule,
     ValueEdit,
@@ -283,6 +284,7 @@ def _spec(row):
     for rule in rules:
         if rule.get("valid_range") is not None:
             rule["valid_range"] = tuple(rule["valid_range"])
+    # ScreenRule supplies the default expected_unit for legacy JSON rows.
     return ModelSpec(row["model_code"], row["category"], tuple(ScreenRule(**rule) for rule in rules))
 
 
@@ -297,7 +299,7 @@ def _string_map(value):
 def _valid_rule(rule):
     if not isinstance(rule, ScreenRule) or not (_nonblank(rule.screen_type) and _nonblank(rule.target_label)):
         return False
-    if rule.convert not in ("number", "x1000"):
+    if rule.convert not in ("number", "x1000") or not isinstance(rule.expected_unit, str):
         return False
     bounds = rule.valid_range
     return bounds is None or (
@@ -417,19 +419,15 @@ class SQLiteDeviceRepository:
     def exists(self, serial_no: str) -> bool:
         return self._db.execute("SELECT 1 FROM devices WHERE serial_no=?", (serial_no.strip(),)).fetchone() is not None
 
-    def lookup_for_exam(self, serial_no: str) -> tuple[DeviceRecord | None, ModelSpec]:
-        row = self._db.execute("SELECT * FROM devices WHERE serial_no=?", (serial_no.strip(),)).fetchone()
-        if row is None:
-            return None, DEFAULT_GENERIC_SPEC
-        record = _record(row)
-        exact = self._db.execute("SELECT * FROM model_specs WHERE model_code=?", (record.model_code,)).fetchone()
-        if exact:
-            return record, _spec(exact)
-        key = _model_key(record.model_code)
-        specs = self.list_model_specs()
-        for spec in specs:
-            if _model_key(spec.model_code) == key:
-                return record, spec
+    def _device_by_serial(self, clean_serial: str) -> DeviceRecord | None:
+        row = self._db.execute("SELECT * FROM devices WHERE serial_no=?", (clean_serial,)).fetchone()
+        return _record(row) if row else None
+
+    def _exact_model_spec(self, model_code: str) -> ModelSpec | None:
+        row = self._db.execute("SELECT * FROM model_specs WHERE model_code=?", (model_code,)).fetchone()
+        return _spec(row) if row else None
+
+    def _exam_category(self, record: DeviceRecord) -> DeviceCategory:
         entries = self.match_approval_catalog(record.approval_no, record.approval_date, record.model_code, record.maker)
         categories = {entry.inferred_category for entry in entries}
         number = _approval_key(record.approval_no)
@@ -439,10 +437,53 @@ class SQLiteDeviceRepository:
                 "SELECT DISTINCT inferred_category FROM approval_catalog WHERE approval_no_norm=?", (number,)
             )}
         if not categories:
-            categories = {_category(number, record.device_name)}
-        if categories == {"sampling"}:
+            return _category(number, record.device_name)
+        return categories.pop() if len(categories) == 1 else "generic"
+
+    def lookup_for_exam(self, serial_no: str) -> tuple[DeviceRecord | None, ModelSpec]:
+        record = self._device_by_serial(serial_no.strip())
+        if record is None:
+            return None, DEFAULT_GENERIC_SPEC
+        exact = self._exact_model_spec(record.model_code)
+        if exact:
+            return record, exact
+        key = _model_key(record.model_code)
+        specs = self.list_model_specs()
+        for spec in specs:
+            if _model_key(spec.model_code) == key:
+                return record, spec
+        if self._exam_category(record) == "sampling":
             return record, next(s for s in specs if s.model_code == "SAMPLING_STD")
         return record, DEFAULT_GENERIC_SPEC
+
+    def resolve_exam_target(self, serial_no: str, *, model_code_hint: str = "") -> ExamTarget:
+        clean_serial = serial_no.strip()
+        record = self._device_by_serial(clean_serial)
+        hint = model_code_hint.strip()
+        category: DeviceCategory = "generic"
+        spec = None
+        if record is not None:
+            spec = self.find_model_spec(record.model_code)
+            if spec is None or not spec.has_enum_rules:
+                category = self._exam_category(record)
+                if spec is None and category == "sampling":
+                    spec = self._exact_model_spec("SAMPLING_STD")
+        if spec is None or not spec.has_enum_rules:
+            spec = self.find_model_spec(hint)
+        if spec is not None and spec.has_enum_rules:
+            return ExamTarget(clean_serial, record, spec, record is not None, "enum_locked",
+                              spec.allowed_screen_types, spec.category)
+
+        model = record.model_code.strip() if record is not None else hint
+        name = record.device_name.strip() if record is not None else ""
+        label = DEFAULT_GENERIC_SPEC.screen_rules[0].target_label
+        if model:
+            description = f"{name} ({model})" if name else model
+            label = f"{description} {label}"
+        discovery_spec = DEFAULT_GENERIC_SPEC
+        if record is not None or model:
+            discovery_spec = ModelSpec("GENERIC_DEFAULT", category, (ScreenRule("generic_main", label, "number"),))
+        return ExamTarget(clean_serial, record, discovery_spec, record is not None, "open_discovery", (), category)
 
     def search(self, query: str) -> list[DeviceRecord]:
         query = query.strip()
@@ -506,6 +547,20 @@ class SQLiteDeviceRepository:
 
     def list_model_specs(self) -> list[ModelSpec]:
         return [_spec(row) for row in self._db.execute("SELECT * FROM model_specs ORDER BY model_code")]
+
+    def find_model_spec(self, model_code: str) -> ModelSpec | None:
+        code = model_code.strip()
+        if not code or code == "GENERIC_DEFAULT":
+            return None
+        exact = self._exact_model_spec(code)
+        if exact is not None:
+            return exact
+        key = _model_key(code)
+        return next((spec for spec in self.list_model_specs()
+                     if spec.model_code != "GENERIC_DEFAULT" and _model_key(spec.model_code) == key), None)
+
+    def has_model_spec(self, model_code: str) -> bool:
+        return self.find_model_spec(model_code) is not None
 
     def upsert_model_spec(self, spec: ModelSpec) -> None:
         if not (isinstance(spec, ModelSpec) and _nonblank(spec.model_code)

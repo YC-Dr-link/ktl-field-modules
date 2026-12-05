@@ -23,7 +23,7 @@ from b3_cropper.contracts import (
 from b3_device_db import SQLiteDeviceRepository
 from b3_exporter import CsvTxtExporter
 from b3_local_ocr import OnnxLocalOCREngine
-from b3_vision_ai import FakeVisionAI
+from b3_vision_ai import AdapterVisionAI, FakeVisionAI, HarnessPolicy
 from conftest import BOTTOM, BOTTOM_X, BOTTOM_Y, KEYS, SIZE, TOP, _grid, assert_clean_png, rgb
 
 
@@ -33,6 +33,7 @@ PAST = ["2025-10-15", "2024-10-17"]
 READINGS = ["0.869", "0.871", "0.8685"]
 DAY = "2026-10-20"
 DB_NAME = "synthetic.sqlite"
+BAM_TYPES = ("bam_setup", "bam_cal", "bam_conc", "alicat")
 
 
 def _scan_font(size=29):
@@ -153,6 +154,166 @@ def registered_scan(tmp_path, controller):
 def exam_logs(tmp_path):
     with closing(sqlite3.connect(tmp_path / DB_NAME)) as db:
         return db.execute("SELECT exam_date, photo_first, values_json, sha256_json FROM exam_logs").fetchall()
+
+
+@pytest.fixture
+def transport():
+    return Mock()
+
+
+@pytest.fixture
+def adapter_controller(engine, repo, transport):
+    return ExamController(
+        cropper=doc_cropper, ocr=engine, repo=repo, masker=photo_masker,
+        vision=AdapterVisionAI(transport, policy=HarnessPolicy(max_retries=0)), exporter=CsvTxtExporter(),
+    )
+
+
+@pytest.fixture
+def photo_controller(repo, transport):
+    return ExamController(
+        cropper=doc_cropper, ocr=Mock(), repo=repo, masker=photo_masker,
+        vision=AdapterVisionAI(transport, policy=HarnessPolicy(max_retries=0)), exporter=CsvTxtExporter(),
+    )
+
+
+def screen_response(screen_type, raw_value):
+    return dict(screen_type=screen_type, raw_value=raw_value, is_clear=True, reason="",
+                observed_label="합성 측정값", observed_unit="")
+
+
+def test_registered_bam_unknown_screen_requires_confirmation(
+    tmp_path, photo_controller, transport, make_photo,
+):
+    controller = photo_controller
+    controller.confirm_device(DEVICE, PAST)
+    assert controller.has_model_spec(DEVICE.model_code)
+    paths = [make_photo("20261020_093000.jpg"), make_photo("20261020_093100.jpg")]
+    transport.side_effect = [screen_response("bam_setup", "0.123"), screen_response("unknown", "0.456")]
+
+    res = controller.read_exam_by_serial(DEVICE.serial_no, paths)
+    assert res.target.device_registered is True
+    assert res.target.spec_mode == "enum_locked"
+    assert res.target.allowed_screen_types == BAM_TYPES
+    assert transport.call_count == 2
+    for call in transport.call_args_list:
+        prompt, _, schema = call.args
+        assert "bam_setup" in prompt
+        assert schema["properties"]["screen_type"]["enum"] == [*BAM_TYPES, "unknown"]
+    first, unknown = res.values
+    assert first.status == "auto" and first.matched_screen_type == "bam_setup"
+    assert (unknown.status, unknown.reason) == ("needs_check", "UNKNOWN_SCREEN_TYPE")
+
+    path = tmp_path / "confirmed.csv"
+    with pytest.raises(ControllerError) as blocked:
+        controller.finalize_and_export(DEVICE.serial_no, DAY, res.batch, res.values, path)
+    assert blocked.value.code == "UNCONFIRMED_VALUES"
+    assert not path.exists() and exam_logs(tmp_path) == []
+    confirmed = (first, replace(unknown, status="confirmed"))
+    controller.finalize_and_export(DEVICE.serial_no, DAY, res.batch, confirmed, path)
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        row, = csv.reader(stream)
+    assert row[-2:] == ["123", "456"]
+    assert len(exam_logs(tmp_path)) == 1
+
+
+def test_registered_dust_device_without_spec_exports_discovered_value(
+    tmp_path, photo_controller, transport, make_photo,
+):
+    controller = photo_controller
+    device = replace(DEVICE, serial_no="SN-IDC-01", model_code="IDC-211Ⅱ",
+                     maker="합성 제작사", approval_no="SYNTH-IDC-01")
+    controller.confirm_device(device, PAST)
+    assert not controller.has_model_spec(device.model_code)
+    transport.return_value = dict(screen_response("synthetic_dust", "12.34"), has_multiple_candidates=False)
+
+    res = controller.read_exam_by_serial(device.serial_no, [make_photo("20261020_093000.jpg")])
+    assert res.target.device_registered is True
+    assert res.target.record.model_code == device.model_code
+    assert res.target.spec_mode == "open_discovery"
+    assert res.target.allowed_screen_types == ()
+    assert res.target.inferred_category == "dust"
+    transport.assert_called_once()
+    prompt, _, schema = transport.call_args.args
+    assert device.model_code in prompt
+    assert "enum" not in schema["properties"]["screen_type"]
+    value, = res.values
+    assert (value.matched_screen_type, value.status) == ("synthetic_dust", "auto")
+    path = controller.finalize_and_export(device.serial_no, DAY, res.batch, res.values, tmp_path / "dust.csv")
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        assert list(csv.reader(stream)) == [
+            ["20261020093000", max(PAST), device.approval_no, device.maker, device.serial_no, "12.34"]
+        ]
+    assert controller.prepare_session(device.serial_no)[0].last_exam_date == DAY
+
+
+@pytest.mark.parametrize(("hint", "mode", "screen_type", "formatted"), [
+    ("", "open_discovery", "synthetic_display", "0.123"),
+    ("BAM 1020", "enum_locked", "bam_cal", "123"),
+])
+def test_unregistered_serial_routes_by_hint_and_exports_without_registration(
+    tmp_path, photo_controller, transport, make_photo, hint, mode, screen_type, formatted,
+):
+    controller = photo_controller
+    serial = "SN-SYNTH-UNREGISTERED"
+    response = screen_response(screen_type, "0.123")
+    if not hint:
+        response["has_multiple_candidates"] = False
+    transport.return_value = response
+    res = controller.read_exam_by_serial(serial, [make_photo("20261020_093000.jpg")], model_code_hint=hint)
+    assert res.target.device_registered is False and res.target.record is None
+    assert res.target.spec_mode == mode
+    assert res.target.allowed_screen_types == (BAM_TYPES if hint else ())
+    transport.assert_called_once()
+    _, _, schema = transport.call_args.args
+    field = schema["properties"]["screen_type"]
+    if hint:
+        assert field["enum"] == [*BAM_TYPES, "unknown"]
+    else:
+        assert "enum" not in field
+    path = controller.finalize_and_export(serial, DAY, res.batch, res.values, tmp_path / "unregistered.csv")
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        assert list(csv.reader(stream)) == [["20261020093000", "", "", "", serial, formatted]]
+    assert controller.search_devices(serial) == [] and exam_logs(tmp_path) == []
+
+
+@pytest.mark.parametrize("direct_timeout", [False, True], ids=["transport-timeout", "client-timeout"])
+def test_past_dates_timeout_requires_review_before_registration(
+    tmp_path, adapter_controller, transport, repo, monkeypatch, direct_timeout,
+):
+    controller = adapter_controller
+    controller.import_approval_catalog(write_catalog(tmp_path / "catalog.xlsx", [DEVICE]))
+    if direct_timeout:
+        monkeypatch.setattr(controller._vision, "read_past_dates", Mock(side_effect=TimeoutError))
+    else:
+        transport.side_effect = TimeoutError
+    result, = controller.ingest_pdf(write_scan(tmp_path / "scan.png"))
+    assert result.status == "needs_check"
+    assert result.warnings == ("PAST_DATES_NEEDS_CHECK",)
+    assert result.field_statuses["past_dates"] == "needs_check"
+    assert result.past_dates == () and result.record.first_exam_date is None
+    assert not repo.exists(DEVICE.serial_no)
+    if not direct_timeout:
+        transport.assert_called_once()
+        assert "dates" in transport.call_args.args[2]["properties"]
+
+
+@pytest.mark.parametrize("registered", [False, True])
+def test_resolve_exam_target_with_lookup_only_repository(photo_controller, repo, registered, monkeypatch):
+    controller = photo_controller
+    if registered:
+        repo.register_device(DEVICE, PAST)
+    record, spec = repo.lookup_for_exam(DEVICE.serial_no)
+    legacy = Mock(spec_set=["lookup_for_exam"])
+    legacy.lookup_for_exam.return_value = record, spec
+    monkeypatch.setattr(controller, "_repo", legacy)
+    target = controller.resolve_exam_target(DEVICE.serial_no)
+    legacy.lookup_for_exam.assert_called_once_with(DEVICE.serial_no)
+    assert (target.serial_no, target.record, target.spec) == (DEVICE.serial_no, record, spec)
+    assert target.device_registered is registered
+    assert target.spec_mode == ("enum_locked" if registered else "open_discovery")
+    assert target.allowed_screen_types == (BAM_TYPES if registered else ())
+    assert target.inferred_category == spec.category
 
 
 def test_ast_controller_imports_zero_sibling_implementations():

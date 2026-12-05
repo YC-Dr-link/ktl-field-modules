@@ -7,8 +7,9 @@ from pathlib import Path
 from typing import Literal, TypeAlias
 
 from b3_cropper.contracts import (
-    ApprovalCatalogEntry, B3Error, ConvertMode, DeviceRecord, ExportRow, IngestPageResult,
-    MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, SafeImage, ValueEdit, ValueStatus,
+    ApprovalCatalogEntry, B3Error, ConvertMode, DeviceRecord, ExamSessionReadResult, ExamTarget,
+    ExportRow, IngestPageResult, MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, SafeImage,
+    ValueEdit, ValueStatus,
 )
 
 from .protocols import DeviceRepository, DocCropper, Exporter, LocalOCREngine, PhotoMasker, VisionAIClient
@@ -148,8 +149,13 @@ class ExamController:
         for crop in bundle.ai_crops:
             field_key = re.sub(r"_p\d+$", "", crop.tag)
             if field_key == "past_dates":
-                statuses[field_key] = "auto"
-                for day, status in self._vision.read_past_dates(crop):
+                try:
+                    rows = self._vision.read_past_dates(crop)
+                except TimeoutError:
+                    statuses[field_key] = "needs_check"
+                    continue
+                statuses.setdefault(field_key, "auto")
+                for day, status in rows:
                     normalized = _normalized_day(day)
                     if status == "auto" and normalized is not None:
                         past_dates.append(normalized)
@@ -261,6 +267,19 @@ class ExamController:
     def prepare_session(self, serial_no: str) -> tuple[DeviceRecord | None, ModelSpec]:
         return self._repo.lookup_for_exam(serial_no)
 
+    def has_model_spec(self, model_code: str) -> bool:
+        return self._repo.has_model_spec(model_code)
+
+    def resolve_exam_target(self, serial_no: str, *, model_code_hint: str = "") -> ExamTarget:
+        if hasattr(self._repo, "resolve_exam_target"):
+            return self._repo.resolve_exam_target(serial_no, model_code_hint=model_code_hint)
+        record, spec = self._repo.lookup_for_exam(serial_no)
+        return ExamTarget(
+            serial_no=serial_no, record=record, spec=spec, device_registered=record is not None,
+            spec_mode="enum_locked" if spec.has_enum_rules else "open_discovery",
+            allowed_screen_types=spec.allowed_screen_types, inferred_category=spec.category,
+        )
+
     def save_model_spec(self, spec: ModelSpec) -> None:
         self._repo.upsert_model_spec(spec)
 
@@ -288,6 +307,14 @@ class ExamController:
     ) -> tuple[MaskedBatch, list[PhotoValue]]:
         batch = self._masker.mask_photos(photo_paths, mask_preset_path)
         return batch, self._vision.read_screens(batch.screens, spec)
+
+    def read_exam_by_serial(
+        self, serial_no: str, photo_paths: Sequence[str | Path], *,
+        mask_preset_path: str | Path | None = None, model_code_hint: str = "",
+    ) -> ExamSessionReadResult:
+        target = self.resolve_exam_target(serial_no, model_code_hint=model_code_hint)
+        batch, values = self.read_exam_photos(photo_paths, target.spec, mask_preset_path=mask_preset_path)
+        return ExamSessionReadResult(target=target, batch=batch, values=tuple(values))
 
     def finalize_and_export(
         self, serial_no: str, exam_date: str, batch: MaskedBatch,

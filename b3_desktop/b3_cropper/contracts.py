@@ -9,6 +9,7 @@ CropRoute = Literal["local", "ai", "skip"]
 ValueStatus = Literal["auto", "needs_check", "confirmed", "edited", "failed"]
 ConvertMode = Literal["number", "x1000"]
 DeviceCategory = Literal["sampling", "dust", "generic"]
+SpecMode = Literal["enum_locked", "open_discovery"]
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,7 @@ class ScreenRule:
     target_label: str
     convert: ConvertMode = "number"
     valid_range: tuple[float, float] | None = None
+    expected_unit: str = ""
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,14 @@ class ModelSpec:
     model_code: str
     category: DeviceCategory
     screen_rules: tuple[ScreenRule, ...]
+
+    @property
+    def has_enum_rules(self) -> bool:
+        return bool(self.screen_rules) and self.model_code != "GENERIC_DEFAULT"
+
+    @property
+    def allowed_screen_types(self) -> tuple[str, ...]:
+        return tuple(r.screen_type for r in self.screen_rules) if self.has_enum_rules else ()
 
 
 DEFAULT_GENERIC_SPEC = ModelSpec(
@@ -123,6 +133,27 @@ class PhotoValue:
     convert: ConvertMode
     status: ValueStatus
     reason: str = ""
+    matched_screen_type: str = ""
+    observed_label: str = ""
+    observed_unit: str = ""
+
+
+@dataclass(frozen=True)
+class ExamTarget:
+    serial_no: str
+    record: DeviceRecord | None
+    spec: ModelSpec
+    device_registered: bool
+    spec_mode: SpecMode
+    allowed_screen_types: tuple[str, ...]
+    inferred_category: DeviceCategory = "generic"
+
+
+@dataclass(frozen=True)
+class ExamSessionReadResult:
+    target: ExamTarget
+    batch: MaskedBatch
+    values: tuple[PhotoValue, ...]
 
 
 @dataclass(frozen=True)

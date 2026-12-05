@@ -9,7 +9,9 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from b3_cropper.contracts import DEFAULT_GENERIC_SPEC, ApprovalCatalogEntry, DeviceRecord, ModelSpec, ScreenRule, ValueEdit
+from b3_cropper.contracts import (
+    DEFAULT_GENERIC_SPEC, ApprovalCatalogEntry, DeviceRecord, ExamTarget, ModelSpec, ScreenRule, ValueEdit,
+)
 from b3_device_db import DatabaseError, SQLiteDeviceRepository
 
 
@@ -96,7 +98,7 @@ def test_ast_contract_isolation_and_stdlib_only():
     stdlib = {"sqlite3", "json", "re", "zipfile", "xml.etree.ElementTree", "datetime", "difflib",
               "pathlib", "typing", "dataclasses"}
     contracts = {"ApprovalCatalogEntry", "B3Error", "DEFAULT_GENERIC_SPEC", "DeviceCategory",
-                 "DeviceRecord", "ModelSpec", "ScreenRule", "ValueEdit"}
+                 "DeviceRecord", "ExamTarget", "ModelSpec", "ScreenRule", "SpecMode", "ValueEdit"}
     for path in package.rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
             if isinstance(node, ast.Import):
@@ -357,3 +359,116 @@ def test_model_specs_seed_upsert_and_generic_fallback(tmp_path):
         reopened.upsert_model_spec(exact)
         assert reopened.lookup_for_exam("SYNTH-BAM")[1] == exact
         assert _rows(db, "PRAGMA journal_mode") == [("wal",)]
+
+
+def test_find_and_has_registered_model_spec():
+    with SQLiteDeviceRepository(":memory:") as repo:
+        bam = next(s for s in repo.list_model_specs() if s.model_code == "BAM 1020")
+        for code in (" BAM 1020 ", "BAM-1020∑", "bam1020"):
+            assert repo.find_model_spec(code) == bam
+            assert repo.has_model_spec(code) is True
+        exact = replace(bam, model_code="BAM-1020∑", screen_rules=(ScreenRule("synthetic", "합성값"),))
+        repo.upsert_model_spec(exact)
+        assert repo.find_model_spec("BAM-1020∑") == exact
+        repo.upsert_model_spec(DEFAULT_GENERIC_SPEC)
+        for code in (" GENERIC_DEFAULT ", "generic_default", "  ", "SYNTH-UNKNOWN"):
+            assert repo.find_model_spec(code) is None
+            assert repo.has_model_spec(code) is False
+
+
+def test_model_spec_expected_unit_and_legacy_json(tmp_path):
+    db = tmp_path / "synthetic.db"
+    rule = ScreenRule("flow", "합성 유량", valid_range=(0.0, 10.0), expected_unit="LPM")
+    spec = ModelSpec("SYNTH-FLOW", "sampling", (rule,))
+    with SQLiteDeviceRepository(db) as repo:
+        repo.upsert_model_spec(spec)
+        with _error("INVALID_SPEC"):
+            repo.upsert_model_spec(replace(spec, screen_rules=(replace(rule, expected_unit=12),)))
+
+    legacy_rule = {"screen_type": "flow", "target_label": "합성 유량", "convert": "number", "valid_range": [0.0, 10.0]}
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("INSERT INTO model_specs(model_code, category, screen_rules_json, updated_at) VALUES (?, ?, ?, ?)",
+                     ("SYNTH-LEGACY", "sampling", json.dumps([legacy_rule]), "2020-01-01"))
+    with SQLiteDeviceRepository(db) as repo:
+        assert repo.find_model_spec("SYNTH-FLOW") == spec
+        assert repo.find_model_spec("SYNTH-LEGACY") == ModelSpec(
+            "SYNTH-LEGACY", "sampling", (replace(rule, expected_unit=""),),
+        )
+
+
+def test_resolve_registered_enum_takes_precedence_over_hint(tmp_path):
+    with SQLiteDeviceRepository(":memory:") as repo:
+        repo.import_approval_catalog(_xlsx(tmp_path / "synthetic.xlsx", [[_SAMPLER]]))
+        for device, code, category, screens in (
+            (_device(model="BAM-1020∑"), "BAM 1020", "dust", ("bam_setup", "bam_cal", "bam_conc", "alicat")),
+            (_device(), "SAMPLING_STD", "sampling", ("defender", "alicat")),
+            (replace(_device(model="SYNTH-UNKNOWN"), approval_date=""), "SAMPLING_STD", "sampling", ("defender", "alicat")),
+            (_device(model="SYNTH-OTHER", approval="제ASSG-X호"), "SAMPLING_STD", "sampling", ("defender", "alicat")),
+        ):
+            record = repo.register_device(device, [])
+            spec = repo.find_model_spec(code)
+            target = repo.resolve_exam_target(f" {record.serial_no} ", model_code_hint="MEZUS 610")
+            assert target == ExamTarget(record.serial_no, record, spec, True, "enum_locked", screens, category)
+            assert repo.lookup_for_exam(record.serial_no) == (record, spec)
+
+
+@pytest.mark.parametrize(("name", "label"), [
+    (" 합성기기 ", "합성기기 (SYNTH-D) 화면 중앙 주 측정값"),
+    ("  ", "SYNTH-D 화면 중앙 주 측정값"),
+])
+def test_resolve_registered_dust_with_and_without_enum_hint(name, label):
+    with SQLiteDeviceRepository(":memory:") as repo:
+        device = replace(_device(model="SYNTH-D", approval="제IAMS-X호"), device_name=name)
+        record = repo.register_device(device, [])
+        spec = ModelSpec("GENERIC_DEFAULT", "dust", (ScreenRule("generic_main", label),))
+        for hint in ("", "SYNTH-UNKNOWN"):
+            assert repo.resolve_exam_target(record.serial_no, model_code_hint=hint) == ExamTarget(
+                record.serial_no, record, spec, True, "open_discovery", (), "dust",
+            )
+        hint_spec = repo.find_model_spec("SAMPLING_STD")
+        assert repo.resolve_exam_target(record.serial_no, model_code_hint=" sampling_std ") == ExamTarget(
+            record.serial_no, record, hint_spec, True, "enum_locked", ("defender", "alicat"), "sampling",
+        )
+        assert repo.lookup_for_exam(record.serial_no) == (record, DEFAULT_GENERIC_SPEC)
+
+
+def test_resolve_conflicting_catalog_categories(tmp_path):
+    dust = (_SAMPLER[0], _SAMPLER[1], "SYNTH-D", "합성먼지계", *_SAMPLER[4:])
+    with SQLiteDeviceRepository(":memory:") as repo:
+        repo.import_approval_catalog(_xlsx(tmp_path / "synthetic.xlsx", [[_SAMPLER, dust]]))
+        record = repo.register_device(_device(model="SYNTH-UNKNOWN"), [])
+        target = repo.resolve_exam_target(record.serial_no)
+        assert target.spec_mode == "open_discovery"
+        assert target.inferred_category == target.spec.category == "generic"
+        assert repo.lookup_for_exam(record.serial_no) == (record, DEFAULT_GENERIC_SPEC)
+
+
+def test_resolve_sampling_without_standard_spec(tmp_path):
+    db = tmp_path / "synthetic.db"
+    with SQLiteDeviceRepository(db) as repo:
+        record = repo.register_device(_device(approval="제ASSG-X호"), [])
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.execute("DELETE FROM model_specs WHERE model_code='SAMPLING_STD'")
+        target = repo.resolve_exam_target(record.serial_no)
+        assert target.spec_mode == "open_discovery"
+        assert target.inferred_category == target.spec.category == "sampling"
+        assert target.allowed_screen_types == ()
+
+
+def test_resolve_unregistered_serial_with_and_without_hint():
+    serial = "SYNTH-ABSENT"
+    with SQLiteDeviceRepository(":memory:") as repo:
+        for hint, spec in (
+            ("  ", DEFAULT_GENERIC_SPEC),
+            (" SYNTH-MODEL ", ModelSpec("GENERIC_DEFAULT", "generic", (
+                ScreenRule("generic_main", "SYNTH-MODEL 화면 중앙 주 측정값"),
+            ))),
+        ):
+            assert repo.resolve_exam_target(f" {serial} ", model_code_hint=hint) == ExamTarget(
+                serial, None, spec, False, "open_discovery", (), "generic",
+            )
+        spec = repo.find_model_spec("BAM 1020")
+        assert repo.resolve_exam_target(serial, model_code_hint=" bam1020 ") == ExamTarget(
+            serial, None, spec, False, "enum_locked", ("bam_setup", "bam_cal", "bam_conc", "alicat"), "dust",
+        )
+        assert repo.lookup_for_exam(serial) == (None, DEFAULT_GENERIC_SPEC)

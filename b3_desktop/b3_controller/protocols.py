@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
 from b3_cropper.contracts import (
-    ApprovalCatalogEntry, ConvertMode, DeviceRecord, ExportRow, LocalCrop, MaskedBatch,
+    ApprovalCatalogEntry, ConvertMode, DeviceRecord, ExamTarget, ExportRow, LocalCrop, MaskedBatch,
     ModelSpec, PageCropBundle, PhotoValue, SafeImage, ValueEdit, ValueStatus,
 )
 
@@ -42,6 +42,12 @@ class DeviceRepository(Protocol):
     def exists(self, serial_no: str) -> bool: ...
 
     def lookup_for_exam(self, serial_no: str) -> tuple[DeviceRecord | None, ModelSpec]: ...
+
+    def find_model_spec(self, model_code: str) -> ModelSpec | None: ...
+
+    def has_model_spec(self, model_code: str) -> bool: ...
+
+    def resolve_exam_target(self, serial_no: str, *, model_code_hint: str = "") -> ExamTarget: ...
 
     def import_approval_catalog(self, path: str | Path, *, source_version: str = "") -> int: ...
 
