@@ -13,6 +13,9 @@ from .lcd_processor import MAX_CHUNK_WIDTH
 
 def color_svd_diag_bgr(bgr: np.ndarray) -> np.ndarray:
     """Map distance from the dominant background along the first RGB component."""
+    if not (isinstance(bgr, np.ndarray) and bgr.ndim == 3
+            and bgr.shape[0] > 0 and bgr.shape[1] > 0 and bgr.shape[2] == 3):
+        raise CropError("INVALID_IMAGE", "Expected non-empty HxWx3 RGB array")
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
     h, w, _ = rgb.shape
     x_mat = rgb.reshape(-1, 3)
@@ -46,7 +49,7 @@ def _decode_chunk(data: bytes, *, max_width: int | None = None) -> np.ndarray:
             if max_width is not None and image.width > max_width:
                 raise CropError("OVERSIZED_FIELD_CHUNK", f"Decoded field chunk is {image.width}px wide")
             return cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
-    except (OSError, ValueError, TypeError) as exc:
+    except (Image.DecompressionBombError, OSError, ValueError, TypeError) as exc:
         raise CropError("DECODE_FAILED", "Could not decode the field chunk.") from exc
 
 

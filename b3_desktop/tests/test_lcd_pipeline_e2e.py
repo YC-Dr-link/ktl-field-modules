@@ -52,7 +52,10 @@ class Transports:
     def _locate(self, request):
         # Width encodes which generated photo reached the transport, even for a single-photo retry.
         with Image.open(BytesIO(request.png_bytes)) as image:
-            return self.photos[image.width - 240]
+            response = self.photos[image.width - 240]
+        if "values" not in request.json_schema["properties"]:
+            return {**response, "values": {}}
+        return response
 
     def _gate(self, request):
         answers = []

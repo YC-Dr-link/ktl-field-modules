@@ -53,7 +53,7 @@ def _masked_photo(path, masks):
         with Image.open(BytesIO(raw)) as image:
             captured = _capture_time(image, path, mtime)
             pixels = np.array(ImageOps.exif_transpose(image).convert("RGB"), copy=True)
-    except (OSError, ValueError, SyntaxError) as exc:
+    except (Image.DecompressionBombError, OSError, ValueError, SyntaxError) as exc:
         raise CropError("INVALID_PHOTO", f"Could not read photo {path.name}") from exc
     h, w = pixels.shape[:2]
     left, top, right, bottom = masks["landscape" if w >= h else "portrait"]

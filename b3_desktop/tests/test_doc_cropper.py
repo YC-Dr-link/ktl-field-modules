@@ -425,8 +425,11 @@ def test_atomic_replacement_failure_preserves_previous_preset(tmp_path, doc_conf
         raise PermissionError("synthetic replacement failure")
 
     monkeypatch.setattr(Path, "replace", fail_replace)
-    with pytest.raises(PermissionError, match="synthetic replacement"):
+    with pytest.raises((PermissionError, CropError), match="synthetic replacement") as error:
         save_preset(doc_config, tmp_path)
+    if isinstance(error.value, CropError):
+        assert error.value.code == "PRESET_IO_ERROR"
+        assert isinstance(error.value.__cause__, PermissionError)
     assert list(tmp_path.iterdir()) == [target] and target.read_bytes() == previous
 
 

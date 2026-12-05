@@ -99,7 +99,7 @@ def test_migrate_populated_legacy_database(tmp_path):
         with reopened._db:
             reopened._db.execute("UPDATE exam_logs SET session_uuid='synthetic-legacy' WHERE id=42")
         assert finalize(reopened, session_uuid="synthetic-legacy", exam_date="2020-02-02",
-                        photo_first="synthetic-old.png", formatted_values=["9"], sha256_by_name={}) == (
+                        photo_first="synthetic-old.png", formatted_values=["9"], sha256_by_name={}, chunks=()) == (
             42, None, reopened.lookup_for_exam(SERIAL)[0])
 
 
@@ -191,7 +191,8 @@ def test_stale_template_edit_keeps_caution_counts_by_field_key(repo):
     finalize(repo)
     fields = (replace(other_field, caution_count=5), replace(FIELD, label="합성 변경"))
     updated = repo.upsert_serial_template(SERIAL, replace(cached, fields=fields))
-    assert updated == replace(cached, fields=(fields[0], replace(fields[1], caution_count=1)))
+    assert updated == replace(cached, revision=cached.revision + 1,
+                              fields=(fields[0], replace(fields[1], caution_count=1)))
     assert repo.list_serial_templates(SERIAL) == [updated]
 
 
@@ -219,7 +220,7 @@ def test_finalize_audit_retry_export_and_metadata(tmp_path):
         repo.register_device(replace(saved, maker="변경 제작사", extra_fields={}), [])
 
     with SQLiteDeviceRepository(path) as repo:
-        assert finalize(repo) == (exam_id, previous, snapshot)
+        assert finalize(repo, chunks=chunks) == (exam_id, previous, snapshot)
         with pytest.raises(DatabaseError) as error:
             finalize(repo, serial_no=OTHER)
         assert error.value.code == "SESSION_CONFLICT"
@@ -265,7 +266,7 @@ def test_finalize_audit_retry_export_and_metadata(tmp_path):
         repo.mark_exam_exported(exam_id)
         _, previous, current = finalize(repo, session_uuid="synthetic-earlier", exam_date="2020-01-01", chunks=())
         assert (previous, current.first_exam_date, current.last_exam_date) == ("2024-02-29", "2020-01-01", "2024-02-29")
-        assert finalize(repo) == (exam_id, snapshot.last_exam_date, snapshot)
+        assert finalize(repo, chunks=chunks) == (exam_id, snapshot.last_exam_date, snapshot)
         assert repo.list_lcd_exam_summaries()[0] == replace(summary, export_state="exported")
 
 
@@ -300,12 +301,15 @@ def test_invalid_exam_header(repo, changes):
 
 
 def test_late_constraint_failure_rolls_back_and_allows_retry(repo):
-    # The second insert violates (exam_log_id, photo_index, field_key) after the first correction.
+    # Fail inside SQLite after the first correction has already been inserted.
+    repo._db.execute("""CREATE TRIGGER reject_second BEFORE INSERT ON exam_chunk_readings
+                        WHEN NEW.photo_index=1 BEGIN SELECT RAISE(ABORT,'second chunk rejected'); END""")
     for existing in (False, True):
         if existing:
             repo.upsert_serial_template(SERIAL, TEMPLATE)
-        with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
-            finalize(repo, chunks=(CHUNK, CHUNK))
+        with pytest.raises(DatabaseError, match="second chunk rejected") as error:
+            finalize(repo, chunks=(CHUNK, replace(CHUNK, photo_index=1)))
+        assert error.value.code == "DB_ERROR" and isinstance(error.value.__cause__, sqlite3.IntegrityError)
         assert (repo.get_device_id(SERIAL) is not None) == existing
         assert not repo.exists(SERIAL)
         assert repo.list_lcd_exam_summaries() == repo.list_human_corrections() == []

@@ -1,7 +1,7 @@
 """Rectify record tables and extract local or shareable crops, in page order."""
 
-from collections.abc import Iterator
-from contextlib import closing
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import closing, suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -30,6 +30,13 @@ _ID_PATTERN = re.compile(r"[0-9A-Za-z가-힣_-]{1,64}")
 _DEFAULT_BAR_RATIO = 0.55
 
 
+def _file_path(value: str | Path) -> Path:
+    path = Path(value)
+    if "\x00" in str(path):
+        raise CropError("INVALID_INPUT", "Invalid file path")
+    return path
+
+
 def _preset_id(value, *, editable=False) -> str:
     if not isinstance(value, str) or not _ID_PATTERN.fullmatch(value):
         raise CropError("INVALID_PRESET", "Expected 1–64 characters from 0-9, A-Z, a-z, 가-힣, _ or -")
@@ -43,6 +50,10 @@ def _bar_ratio(value, error_code="INVALID_BAR_RATIO") -> float:
     if isinstance(value, bool) or not isinstance(value, Real) or not 0.05 <= value <= 0.95:
         raise CropError(error_code, "A bar ratio must be a number from 0.05 through 0.95")
     return float(value)
+
+
+def _valid_target_width(width) -> bool:
+    return type(width) is int and 2 <= width <= 8192
 
 
 def _validate_doc_preset(preset: dict) -> None:
@@ -65,7 +76,7 @@ def _validate_doc_preset(preset: dict) -> None:
         for name in ("top", "bottom"):
             table = preset["tables"][name]
             width = table.get("target_width", 1400)
-            if type(width) is not int or width < 2 or not isinstance(table["crops"], list):
+            if not _valid_target_width(width) or not isinstance(table["crops"], list):
                 raise ValueError(f"Invalid {name} table")
             for crop in table["crops"]:
                 key, route = crop["key"], crop["route"]
@@ -93,7 +104,7 @@ def _validate_doc_preset(preset: dict) -> None:
 
 
 def _doc_preset(path):
-    preset = _read_preset("doc_ktl_record.json", path)
+    preset = _read_preset("doc_ktl_record.json", None if path is None else _file_path(path))
     _validate_doc_preset(preset)
     return preset
 
@@ -102,7 +113,7 @@ def list_presets(user_dir: str | Path | None = None) -> list[str]:
     """Return the built-in ID first, followed by sorted, valid user preset IDs."""
     ids = set()
     if user_dir is not None:
-        for path in Path(user_dir).glob("*.json"):
+        for path in _file_path(user_dir).glob("*.json"):
             if not path.is_file():
                 continue
             try:
@@ -122,41 +133,69 @@ def save_preset(preset_data: dict, user_dir: str | Path) -> Path:
     try:
         text = json.dumps(preset_data, ensure_ascii=False, allow_nan=False, indent=2)
         payload = (text + "\n").encode("utf-8")
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, RecursionError) as exc:
         raise CropError("INVALID_PRESET", "Preset is not valid UTF-8 JSON") from exc
 
-    directory = Path(user_dir)
-    directory.mkdir(parents=True, exist_ok=True)
+    directory = _file_path(user_dir)
     target = directory / f"{preset_id}.json"
     temp_path = None
     try:
+        directory.mkdir(parents=True, exist_ok=True)
         with NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as temp:
             temp_path = Path(temp.name)
             temp.write(payload)
         temp_path.replace(target)
+    except OSError as exc:
+        raise CropError("PRESET_IO_ERROR", str(exc)) from exc
     finally:
         if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+            with suppress(OSError):
+                temp_path.unlink(missing_ok=True)
     return target
 
 
 def delete_preset(preset_id: str, user_dir: str | Path) -> None:
     """Delete a user preset by ID."""
     preset_id = _preset_id(preset_id, editable=True)
-    target = Path(user_dir) / f"{preset_id}.json"
+    target = _file_path(user_dir) / f"{preset_id}.json"
     try:
         target.unlink()
     except FileNotFoundError as exc:
         raise CropError("PRESET_NOT_FOUND", f"No preset named {preset_id}") from exc
+    except OSError as exc:
+        raise CropError("PRESET_IO_ERROR", str(exc)) from exc
 
 
-def _read_pages(path: str | Path) -> Iterator[tuple[int, np.ndarray, str]]:
-    path = Path(path)
+def _selected_pages(page_indices: Iterator[int] | None, count: int) -> Sequence[int]:
+    if page_indices is None:
+        return range(count)
+    selected = {}
+    for idx in page_indices:
+        if type(idx) is not int or not 0 <= idx < count:
+            raise CropError("PAGE_OUT_OF_RANGE", f"Page index out of range: {idx}")
+        selected[idx] = None
+    return tuple(selected)
+
+
+def _read_pages(path: str | Path, page_indices: Iterable[int] | None = None) -> Iterator[tuple[int, np.ndarray, str]]:
+    indices = None
+    if page_indices is not None:
+        message = "page_indices must be a sequence of integers"
+        if isinstance(page_indices, (str, bytes)) or not isinstance(page_indices, Iterable):
+            raise CropError("PAGE_OUT_OF_RANGE", message)
+        try:
+            indices = iter(page_indices)
+        except TypeError as exc:
+            raise CropError("PAGE_OUT_OF_RANGE", message) from exc
+
+    path = _file_path(path)
     suffix = path.suffix.lower()
     if suffix not in (".pdf", ".png", ".jpg", ".jpeg"):
         raise CropError("UNSUPPORTED_FORMAT", f"Unsupported document extension {suffix}")
     try:
         if suffix != ".pdf":
+            if not _selected_pages(indices, 1):
+                return
             data = np.fromfile(path, dtype=np.uint8)
             flags = cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION
             image = cv2.imdecode(data, flags) if data.size else None
@@ -171,7 +210,7 @@ def _read_pages(path: str | Path) -> Iterator[tuple[int, np.ndarray, str]]:
         try:
             with _PDF_LOCK:
                 count = len(document)
-            for index in range(count):
+            for index in _selected_pages(indices, count):
                 with _PDF_LOCK, closing(document[index]) as page:
                     with closing(page.render(scale=200 / 72, force_bitmap_format=pdfium.raw.FPDFBitmap_BGR)) as bitmap:
                         image = bitmap.to_numpy().copy()
@@ -207,8 +246,15 @@ def _find_tables(image):
     return [c for _, c in sorted(candidates, key=lambda pair: pair[0])]
 
 
+def _validate_bgr(image: np.ndarray) -> None:
+    if not (isinstance(image, np.ndarray) and image.ndim == 3
+            and image.shape[0] > 0 and image.shape[1] > 0 and image.shape[2] == 3):
+        raise CropError("INVALID_IMAGE", "Expected non-empty HxWx3 BGR array")
+
+
 def fix_orientation(image: np.ndarray, rule: dict):
     """Return upright BGR pixels, ordered contours and an upright-to-input transform."""
+    _validate_bgr(image)
     h, w = image.shape[:2]
     to_source = np.eye(3)
     if rule.get("aspect") == "portrait" and w > h:
@@ -226,6 +272,9 @@ def fix_orientation(image: np.ndarray, rule: dict):
 
 def warp_table(image: np.ndarray, contour: np.ndarray, target_width: int = 1400):
     """Return the rectified BGR table and its table-to-upright transform."""
+    _validate_bgr(image)
+    if not _valid_target_width(target_width):
+        raise CropError("INVALID_PRESET", "Table target_width must be an integer in 2..8192")
     hull = cv2.convexHull(contour)
     corners = cv2.approxPolyDP(hull, 0.015 * cv2.arcLength(hull, True), True)
     if len(corners) != 4:
@@ -395,15 +444,30 @@ def _crop_page(source, index, digest, preset, outlines=None):
     return PageCropBundle(index, serial, tuple(local), tuple(shareable))
 
 
-def crop_document(input_path: str | Path, preset_path: str | Path | None = None,
-                  *, user_dir: str | Path | None = None) -> list[PageCropBundle]:
-    """Crop with a preset file, or resolve a bare preset ID in user_dir."""
-    if user_dir is not None and isinstance(preset_path, str) and not Path(preset_path).suffix:
-        preset_id = _preset_id(preset_path)
-        preset_path = None if preset_id == _BUILTIN_ID else Path(user_dir) / f"{preset_id}.json"
-    preset = _doc_preset(preset_path)
-    with closing(_read_pages(input_path)) as pages:
-        return [_crop_page(image, index, digest, preset) for index, image, digest in pages]
+def crop_document(
+    pdf_path: str | Path | None = None, preset: str | Path | None = None, *,
+    user_dir: str | Path | None = None, page_indices: Iterable[int] | None = None,
+    input_path: str | Path | None = None, preset_path: str | Path | None = None,
+) -> list[PageCropBundle]:
+    """Crop selected pages once in request order, or all pages in document order."""
+    # Retain the original keyword names for callers using image paths or preset files.
+    if input_path is not None:
+        if pdf_path is not None:
+            raise TypeError("Specify only one of pdf_path and input_path")
+        pdf_path = input_path
+    if pdf_path is None:
+        raise TypeError("A document path is required")
+    if preset_path is not None:
+        if preset is not None:
+            raise TypeError("Specify only one of preset and preset_path")
+        preset = preset_path
+    if preset == _BUILTIN_ID:
+        preset = None
+    elif user_dir is not None and isinstance(preset, str) and not _file_path(preset).suffix:
+        preset = _file_path(user_dir) / f"{_preset_id(preset)}.json"
+    config = _doc_preset(preset)
+    with closing(_read_pages(pdf_path, page_indices)) as pages:
+        return [_crop_page(image, index, digest, config) for index, image, digest in pages]
 
 
 def _grid_edges(mask, axis, ratio):
@@ -449,13 +513,17 @@ def detect_cells_for_editor(
     v_bar_ratio: float | None = None,
 ) -> dict[str, list[tuple[float, float, float, float]]]:
     """Find normalized cells; explicit axis ratios take priority over document settings."""
+    if type(page_index) is not int or page_index < 0:
+        raise CropError("PAGE_OUT_OF_RANGE", f"Page index out of range: {page_index}")
     if h_bar_ratio is not None:
         h_bar_ratio = _bar_ratio(h_bar_ratio)
     if v_bar_ratio is not None:
         v_bar_ratio = _bar_ratio(v_bar_ratio)
     if isinstance(source, np.ndarray):
+        _validate_bgr(source)
         if bottom_table is None:
             raise ValueError("Pass both rectified BGR tables")
+        _validate_bgr(bottom_table)
         h = _DEFAULT_BAR_RATIO if h_bar_ratio is None else h_bar_ratio
         v = _DEFAULT_BAR_RATIO if v_bar_ratio is None else v_bar_ratio
         return {"top": _cells(source, h, v), "bottom": _cells(bottom_table, h, v)}

@@ -92,7 +92,7 @@ def test_discovery_request_and_geometry(direction, rotation):
 
     def send(request):
         requests.append(request)
-        return screen(direction=direction, values={"unused": "123"})
+        return screen(direction=direction, values={})
 
     config = Stage1Config(max_output_tokens=256)
     adapter = AdapterStage1Extractor(send, config=config)
@@ -120,7 +120,7 @@ def test_registered_request_and_raw_field_order(templates):
 
     def send(request):
         requests.append(request)
-        return screen("panel_b", values={"extra": "skip", "bb": "  -01.0300  "})
+        return screen("panel_b", values={"aa": "skip", "bb": "  -01.0300  "})
 
     result, = AdapterStage1Extractor(send).extract_photos([photo(1)], templates)
     assert result == Stage1Result(0, "panel_b", "right", 270, (.2, .1, .8, .5),
@@ -169,7 +169,7 @@ def test_stage1_rejects_reserved_key_before_transport(key, templates):
 @pytest.mark.parametrize("box,expected", [(None, None), ([100, 200, 500, 800], (.2, .1, .8, .5))])
 def test_non_lcd_unknown_has_no_values(registered, box, expected, templates):
     response = {"screen_type": "unknown", "text_top_direction": "left", "lcd_box_1000": box,
-                "values": {"sticker": "001"}}
+                "values": {}}
     result, = AdapterStage1Extractor(lambda _: response).extract_photos([photo(1)], templates if registered else ())
     assert result == Stage1Result(0, "unknown", "left", 90, expected, (), "unknown")
 

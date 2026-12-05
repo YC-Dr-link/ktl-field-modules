@@ -3,10 +3,12 @@
 import math
 import struct
 from collections.abc import Sequence
+from io import BytesIO
 from numbers import Real
 
 import cv2
 import numpy as np
+from PIL import Image
 
 from .contracts import CropError, FieldChunk, PanelMode, SafeImage, Stage1Result, TemplateSpec, TileSheetBundle
 
@@ -33,8 +35,10 @@ def _clean_png(bgr: np.ndarray) -> bytes:
 def _decode(data: bytes) -> np.ndarray:
     if data:
         try:
-            image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-        except (cv2.error, TypeError, ValueError) as exc:
+            # Read the image header to apply Pillow's pixel limit before OpenCV decodes it.
+            with BytesIO(data) as stream, Image.open(stream):
+                image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        except (Image.DecompressionBombError, OSError, cv2.error, TypeError, ValueError) as exc:
             raise CropError("DECODE_FAILED", "Could not decode the image.") from exc
         if image is not None:
             return image
@@ -110,10 +114,10 @@ def _rectify_panel(
     if panel_mode not in ("mono_lcd", "tft_inner_white"):
         raise CropError("INVALID_PANEL_MODE", "Unknown LCD panel mode.")
     if canon_wh is not None and not (
-        isinstance(canon_wh, (tuple, list)) and len(canon_wh) == 2
-        and all(isinstance(n, int) and n >= 2 for n in canon_wh)
+        isinstance(canon_wh, tuple) and len(canon_wh) == 2
+        and all(type(n) is int and 2 <= n <= 4096 for n in canon_wh)
     ):
-        raise CropError("INVALID_CANON_SIZE", "Canonical width and height must be integers >= 2.")
+        raise CropError("INVALID_CANON_SIZE", "canon_wh must be integers in 2..4096")
 
     image = _decode(photo.clean_png_bytes)
     tight, padded = _roi(image, box), _roi(image, box, 0.08)

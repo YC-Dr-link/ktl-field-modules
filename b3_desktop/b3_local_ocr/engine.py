@@ -15,12 +15,17 @@ class OCRError(B3Error):
     """Local ONNX OCR initialization or crop decoding error."""
 
 
+LocalOCRError = OCRError
+
+
 def tight_crop(bgr_image: np.ndarray, *, pad: int = 6) -> np.ndarray | None:
-    """Return the padded ink bounds in the original BGR image, or None for a blank."""
+    """Return the padded ink bounds in the original image, or None for a blank."""
+    if not (isinstance(bgr_image, np.ndarray) and bgr_image.ndim in (2, 3)
+            and bgr_image.shape[0] > 0 and bgr_image.shape[1] > 0
+            and (bgr_image.ndim == 2 or bgr_image.shape[2] in (3, 4))):
+        raise LocalOCRError("INVALID_IMAGE", "Expected non-empty 2D or 3/4-channel image")
     height, width = bgr_image.shape[:2]
-    if height == 0 or width == 0:
-        return None
-    gray = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
+    gray = bgr_image if bgr_image.ndim == 2 else cv2.cvtColor(bgr_image, cv2.COLOR_BGR2GRAY)
     edge = 2 if min(height, width) > 12 else 0
     roi = gray[edge : height - edge, edge : width - edge]
     if int(roi.max()) - int(roi.min()) < 25:
@@ -90,8 +95,10 @@ class OnnxLocalOCREngine:
         intra_threads: int = 2,
         min_confidence: float = 0.85,
     ) -> None:
-        if intra_threads < 1 or not (0.0 <= min_confidence <= 1.0):
-            raise OCRError("INVALID_CONFIG", "Expected positive threads and confidence in [0, 1].")
+        if type(intra_threads) is not int or intra_threads < 1:
+            raise LocalOCRError("INVALID_CONFIG", "intra_threads must be a positive integer")
+        if not (0.0 <= min_confidence <= 1.0):
+            raise OCRError("INVALID_CONFIG", "Expected confidence in [0, 1].")
         if model_path is None:
             model_path = os.environ.get("B3_OCR_MODEL_PATH", "").strip() or (
                 Path(__file__).with_name("models") / "korean_PP-OCRv5_rec_mobile.onnx"

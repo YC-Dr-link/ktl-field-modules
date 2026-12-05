@@ -103,6 +103,16 @@ def _instructions(templates: Sequence[TemplateSpec]) -> tuple[str, dict[str, obj
 def _parse(index: int, response: object, templates: Sequence[TemplateSpec]) -> Stage1Result:
     if not isinstance(response, dict):
         raise ValueError("Expected a screen object.")
+    allowed = {"screen_type", "text_top_direction", "lcd_box_1000", "values"}
+    if not set(response).issubset(allowed):
+        raise ValueError("Unexpected keys in Stage 1 response")
+    if "values" in response:
+        values = response["values"]
+        if not isinstance(values, dict) or not all(isinstance(v, str) for v in values.values()):
+            raise ValueError("Expected values mapping field keys to strings.")
+        known = {f.field_key for t in templates for f in t.fields}
+        if not set(values).issubset(known):
+            raise ValueError("Unexpected field key in Stage 1 values")
     screen = response["screen_type"]
     direction = response["text_top_direction"]
     if not isinstance(screen, str) or not screen.strip():
@@ -125,10 +135,6 @@ def _parse(index: int, response: object, templates: Sequence[TemplateSpec]) -> S
     if matched is None:
         raise ValueError("Expected a registered screen_type or unknown.")
     values = response["values"]
-    if not isinstance(values, dict) or not all(
-        isinstance(k, str) and isinstance(v, str) for k, v in values.items()
-    ):
-        raise ValueError("Expected values mapping field keys to strings.")
     raw_values = tuple((f.field_key, values.get(f.field_key, "").strip()) for f in matched.fields)
     return Stage1Result(index, screen, direction, rotation, box, raw_values)
 

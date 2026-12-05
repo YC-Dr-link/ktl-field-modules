@@ -15,8 +15,8 @@ from b3_cropper.contracts import (
 @runtime_checkable
 class DocCropper(Protocol):
     def crop_document(
-        self, input_path: str | Path, preset_path: str | Path | None = None,
-        *, user_dir: str | Path | None = None,
+        self, pdf_path: str | Path, preset: str | Path | None = None,
+        *, user_dir: str | Path | None = None, page_indices: Sequence[int] | None = None,
     ) -> list[PageCropBundle]: ...
 
     def inspect_crop_before_ai(

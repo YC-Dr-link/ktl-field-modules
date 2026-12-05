@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from b3_cropper.contracts import (
-    DefectType, GateVerdict, GateVerdictCode, SafeImage, Stage3EnginePreset, TileSheetBundle,
+    GateVerdict, SafeImage, Stage3EnginePreset, TileSheetBundle,
 )
 
 from .client import VisionError, _ReadCall, _schema, validate_safe_image
@@ -62,7 +62,7 @@ class Stage3QualityGate(Protocol):
     def evaluate_sheets(self, sheets: Sequence[TileSheetBundle]) -> dict[str, GateVerdict]: ...
 
 
-_FAIL_CODES: dict[DefectType, GateVerdictCode] = {
+_FAIL_CODES = {
     "ghost_or_faded": "fail_ghost_or_faded",
     "blur_smear": "fail_blur_smear",
     "glare_or_cutoff": "fail_glare_or_cutoff",
@@ -75,9 +75,9 @@ def _unverified(chunk_id: str) -> GateVerdict:
 
 
 def _verdict_from_item(chunk_id: str, item: object) -> GateVerdict:
-    if not isinstance(item, dict):
+    if not isinstance(item, dict) or set(item) != {"slot", "decision", "defect_type"}:
         return _unverified(chunk_id)
-    decision, defect = item.get("decision"), item.get("defect_type")
+    decision, defect = item["decision"], item["defect_type"]
     if type(decision) is not str or decision not in ("PASS", "FAIL"):
         return _unverified(chunk_id)
     if type(defect) is not str or defect not in _DEFECTS:
@@ -90,7 +90,7 @@ def _verdict_from_item(chunk_id: str, item: object) -> GateVerdict:
 
 
 def _sheet_verdicts(sheet: TileSheetBundle, response: object) -> dict[str, GateVerdict]:
-    if not isinstance(response, dict) or not isinstance(response.get("items"), list):
+    if not isinstance(response, dict) or set(response) != {"items"} or not isinstance(response["items"], list):
         raise ValueError("Expected an items array.")
 
     # A second occurrence invalidates the slot regardless of either item's decision.

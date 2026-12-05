@@ -97,7 +97,7 @@ def test_screen_and_gate_schemas():
 @pytest.mark.parametrize("count", [0, 1, 2])
 def test_stage1_schema_and_partial_mock_values(count):
     other = replace(PANEL, template_key="other", fields=(replace(FLOW, field_key="extra"),))
-    send = Mock(return_value=screen(flow=" 12 "))
+    send = Mock(return_value=screen(flow=" 12 ") if count else screen())
     result, = AdapterStage1Extractor(send).extract_photos([photo(1)], (PANEL, other)[:count])
     request = send.call_args.args[0]
     assert_strict(request.json_schema)

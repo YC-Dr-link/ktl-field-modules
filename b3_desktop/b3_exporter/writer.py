@@ -22,12 +22,16 @@ class ExportError(B3Error):
 def format_value(raw_value: str, convert: ConvertMode) -> str:
     if not isinstance(raw_value, str) or not (value := raw_value.strip()):
         raise ExportError("INVALID_VALUE", "A nonempty numeric string is required.")
+    if len(value) > 128:
+        raise ExportError("INVALID_NUMBER", "Numeric text must be at most 128 characters.")
     try:
         number = Decimal(value)
     except InvalidOperation as exc:
         raise ExportError("INVALID_VALUE", "Invalid decimal value.") from exc
     if not number.is_finite():
         raise ExportError("INVALID_VALUE", "A finite decimal value is required.")
+    if abs(number.adjusted()) > 1000:
+        raise ExportError("INVALID_NUMBER", "Decimal magnitude is outside the supported range.")
 
     if convert == "number":
         if "e" in value.lower():
@@ -85,9 +89,11 @@ class CsvTxtExporter:
         if encoding not in ("utf-8-sig", "cp949"):
             raise ExportError("UNSUPPORTED_ENCODING", "Unsupported output encoding.")
 
-        target = Path(out_path)
         temporary = None
         try:
+            target = Path(out_path)
+            if "\x00" in str(target):
+                raise ExportError("EXPORT_IO_ERROR", "Invalid output path")
             target.parent.mkdir(parents=True, exist_ok=True)
             with NamedTemporaryFile(
                 mode="w", encoding=encoding, newline="", dir=target.parent, delete=False
@@ -112,7 +118,12 @@ class CsvTxtExporter:
             temporary = None
         except (OSError, UnicodeEncodeError) as exc:
             raise ExportError("WRITE_FAILED", "Could not write the export file.") from exc
+        except ValueError as exc:
+            raise ExportError("EXPORT_IO_ERROR", "Invalid output path") from exc
         finally:
             if temporary is not None:
-                temporary.unlink(missing_ok=True)
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return target

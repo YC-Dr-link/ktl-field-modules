@@ -7,7 +7,7 @@ from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Sequence
+from typing import Sequence, get_args
 
 from b3_cropper.contracts import (
     DEFAULT_GENERIC_SPEC,
@@ -17,6 +17,7 @@ from b3_cropper.contracts import (
     DeviceCategory,
     DeviceRecord,
     ExamTarget,
+    GateVerdictCode,
     HumanCorrectionRecord,
     LcdExamSummaryRow,
     ModelSpec,
@@ -32,6 +33,36 @@ class DatabaseError(B3Error):
 
 
 DeviceDBError = DatabaseError
+
+
+def _db_operation(operation):
+    def translated(*args, **kwargs):
+        try:
+            return operation(*args, **kwargs)
+        except sqlite3.Error as exc:
+            raise DeviceDBError("DB_ERROR", str(exc)) from exc
+
+    translated.__wrapped__ = operation
+    translated.__name__ = operation.__name__
+    translated.__doc__ = operation.__doc__
+    return translated
+
+
+def _valid_utf8_str(val, code="INVALID_TEXT"):
+    if not isinstance(val, str):
+        raise DeviceDBError(code, "Expected UTF-8 text")
+    try:
+        val.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise DeviceDBError(code, "Expected UTF-8 text") from exc
+    return val
+
+
+def _valid_sqlite_int(val, *, lo=1, hi=(1 << 62)):
+    return type(val) is int and lo <= val <= hi
+
+
+_GATE_VERDICTS = get_args(GateVerdictCode)
 
 
 _SCHEMA = """
@@ -72,6 +103,24 @@ CREATE TABLE IF NOT EXISTS exam_logs (
 );
 """
 
+def _chunk_table_sql(verdicts):
+    # Only the contract and historical constants are supplied here.
+    allowed = ", ".join(f"'{code}'" for code in verdicts)
+    return f"""CREATE TABLE IF NOT EXISTS exam_chunk_readings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        exam_log_id INTEGER NOT NULL, device_id INTEGER NOT NULL, photo_index INTEGER NOT NULL,
+        template_key TEXT NOT NULL, template_revision INTEGER NOT NULL, field_key TEXT NOT NULL,
+        source_sha256 TEXT NOT NULL, lcd_box_ltrb_json TEXT NOT NULL,
+        rot_cw INTEGER NOT NULL CHECK (rot_cw IN (0,90,180,270)),
+        gate_verdict TEXT NOT NULL CHECK (gate_verdict IN ({allowed})),
+        ai_raw_value TEXT, final_value TEXT,
+        review_action TEXT NOT NULL CHECK (review_action IN ('auto_confirmed','force_approved','edited','excluded')),
+        exclude_reason TEXT NOT NULL DEFAULT '', chunk_png BLOB NOT NULL,
+        UNIQUE(exam_log_id, photo_index, field_key),
+        FOREIGN KEY(exam_log_id, device_id) REFERENCES exam_logs(id, device_id)
+    )"""
+
+
 _LCD_SCHEMA = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_logs_session_uuid ON exam_logs(session_uuid)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_logs_id_device ON exam_logs(id, device_id)",
@@ -84,20 +133,7 @@ _LCD_SCHEMA = (
         ref_flat_png BLOB, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
         UNIQUE(device_id, template_key)
     )""",
-    """CREATE TABLE IF NOT EXISTS exam_chunk_readings (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        exam_log_id INTEGER NOT NULL, device_id INTEGER NOT NULL, photo_index INTEGER NOT NULL,
-        template_key TEXT NOT NULL, template_revision INTEGER NOT NULL, field_key TEXT NOT NULL,
-        source_sha256 TEXT NOT NULL, lcd_box_ltrb_json TEXT NOT NULL,
-        rot_cw INTEGER NOT NULL CHECK (rot_cw IN (0,90,180,270)),
-        gate_verdict TEXT NOT NULL CHECK (gate_verdict IN (
-            'pass','fail_ghost_or_faded','fail_blur_smear','fail_glare_or_cutoff','fail_format','unverified')),
-        ai_raw_value TEXT, final_value TEXT,
-        review_action TEXT NOT NULL CHECK (review_action IN ('auto_confirmed','force_approved','edited','excluded')),
-        exclude_reason TEXT NOT NULL DEFAULT '', chunk_png BLOB NOT NULL,
-        UNIQUE(exam_log_id, photo_index, field_key),
-        FOREIGN KEY(exam_log_id, device_id) REFERENCES exam_logs(id, device_id)
-    )""",
+    _chunk_table_sql(_GATE_VERDICTS),
     """CREATE TABLE IF NOT EXISTS human_corrections (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         chunk_reading_id INTEGER NOT NULL UNIQUE REFERENCES exam_chunk_readings(id),
@@ -366,11 +402,13 @@ def _finite_box(box):
 def _validate_template(serial_no, template):
     if not (isinstance(template, TemplateSpec) and _nonblank(serial_no) and _nonblank(template.template_key)
             and template.panel_mode in ("mono_lcd", "tft_inner_white")
-            and type(template.canon_w) is int and template.canon_w >= 2
-            and type(template.canon_h) is int and template.canon_h >= 2
-            and type(template.revision) is int and isinstance(template.fields, (tuple, list)) and template.fields
+            and _valid_sqlite_int(template.canon_w, lo=2, hi=4096)
+            and _valid_sqlite_int(template.canon_h, lo=2, hi=4096)
+            and _valid_sqlite_int(template.revision) and isinstance(template.fields, (tuple, list)) and template.fields
             and (template.ref_flat_png is None or isinstance(template.ref_flat_png, bytes))):
         raise DatabaseError("INVALID_TEMPLATE", "잘못된 LCD 템플릿")
+    _valid_utf8_str(serial_no, "INVALID_TEMPLATE")
+    _valid_utf8_str(template.template_key, "INVALID_TEMPLATE")
     if template.template_key.strip().casefold() == "unknown":
         raise DatabaseError("INVALID_TEMPLATE", "예약된 양식 키(unknown)는 사용할 수 없음")
     keys = set()
@@ -381,6 +419,8 @@ def _validate_template(serial_no, template):
                 and type(field.export_csv) is bool and type(field.export_order) is int
                 and type(field.caution_count) is int and field.caution_count >= 0):
             raise DatabaseError("INVALID_TEMPLATE", "잘못된 LCD 필드")
+        for value in (field.field_key, field.label, field.format_regex):
+            _valid_utf8_str(value, "INVALID_TEMPLATE")
         left, top, right, bottom = field.rel_box
         if not (0 <= left < right <= 1 and 0 <= top < bottom <= 1):
             raise DatabaseError("INVALID_TEMPLATE", "잘못된 LCD 필드 좌표")
@@ -391,13 +431,21 @@ def _validate_template(serial_no, template):
         keys.add(field.field_key)
 
 
-def _template(row):
+def _template_fields(fields_json):
     fields = []
-    for field in json.loads(row["fields_json"]):
+    for field in json.loads(fields_json):
         field["rel_box"] = tuple(field["rel_box"])
         fields.append(TemplateFieldSpec(**field))
+    return tuple(fields)
+
+
+def _template(row):
     return TemplateSpec(row["template_key"], row["panel_mode"], row["canon_w"], row["canon_h"],
-                        tuple(fields), row["revision"], row["ref_flat_png"])
+                        _template_fields(row["fields_json"]), row["revision"], row["ref_flat_png"])
+
+
+def _field_geometry(fields):
+    return [(f["field_key"], tuple(f["rel_box"])) for f in fields]
 
 
 def _validate_chunk(chunk):
@@ -411,6 +459,11 @@ def _validate_chunk(chunk):
             and isinstance(chunk.source_sha256, str) and re.fullmatch(r"[0-9A-Fa-f]{64}", chunk.source_sha256)
             and _finite_box(chunk.lcd_box_ltrb) and type(chunk.rot_cw) is int and chunk.rot_cw in (0, 90, 180, 270)):
         raise DatabaseError("INVALID_RECORD", "잘못된 LCD 이미지, 해시 또는 좌표")
+    if (not _valid_sqlite_int(chunk.photo_index, lo=0) or not _valid_sqlite_int(chunk.template_revision)
+            or chunk.gate_verdict not in _GATE_VERDICTS):
+        raise DatabaseError("INVALID_CHUNK_READING", "Invalid LCD chunk index, revision or gate verdict")
+    for value in (chunk.field_key, chunk.template_key, chunk.ai_raw_value, chunk.final_value, chunk.exclude_reason):
+        _valid_utf8_str(value, "INVALID_CHUNK_READING")
 
 
 def _valid_rule(rule):
@@ -427,6 +480,7 @@ def _valid_rule(rule):
 
 
 class SQLiteDeviceRepository:
+    @_db_operation
     def __init__(self, db_path: str | Path):
         self._db = sqlite3.connect(db_path, isolation_level="IMMEDIATE")
         self._db.row_factory = sqlite3.Row
@@ -448,8 +502,33 @@ class SQLiteDeviceRepository:
                     self._db.execute("ALTER TABLE exam_logs ADD COLUMN export_state TEXT NOT NULL DEFAULT 'exported'")
                 if "export_snapshot_json" not in columns:
                     self._db.execute("ALTER TABLE exam_logs ADD COLUMN export_snapshot_json TEXT")
+                # SQLite cannot alter a CHECK in place. Rebuild both sides of the
+                # corrections FK in this transaction, retaining IDs and historical verdicts.
+                chunks = self._db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='exam_chunk_readings'"
+                ).fetchone()
+                migrate_verdicts = chunks is not None and any(
+                    f"'{code}'" not in chunks["sql"] for code in _GATE_VERDICTS
+                )
+                if migrate_verdicts:
+                    self._db.execute("ALTER TABLE human_corrections RENAME TO old_human_corrections")
+                    self._db.execute("ALTER TABLE exam_chunk_readings RENAME TO old_exam_chunk_readings")
+                    # Historical rows keep their original audit codes.
+                    historical = ("fail_ghost_or_blur", "fail_glare_or_clip", "fail_blank_or_noise")
+                    retained = [code for code in historical if f"'{code}'" in chunks["sql"]]
+                    self._db.execute(_chunk_table_sql((*_GATE_VERDICTS, *retained)))
                 for statement in _LCD_SCHEMA:
                     self._db.execute(statement)
+                if migrate_verdicts:
+                    self._db.execute("INSERT INTO exam_chunk_readings SELECT * FROM old_exam_chunk_readings")
+                    self._db.execute("INSERT INTO human_corrections SELECT * FROM old_human_corrections")
+                    self._db.execute("""
+                        UPDATE sqlite_sequence AS current SET seq=max(seq, coalesce(
+                            (SELECT old.seq FROM sqlite_sequence AS old WHERE old.name='old_' || current.name), 0))
+                        WHERE current.name IN ('exam_chunk_readings', 'human_corrections')
+                    """)
+                    self._db.execute("DROP TABLE old_human_corrections")
+                    self._db.execute("DROP TABLE old_exam_chunk_readings")
                 self._db.executemany(
                     "INSERT OR IGNORE INTO model_specs(model_code, category, screen_rules_json, updated_at) "
                     "VALUES (?, ?, ?, ?)",
@@ -459,6 +538,7 @@ class SQLiteDeviceRepository:
             self.close()
             raise
 
+    @_db_operation
     def close(self) -> None:
         self._db.close()
 
@@ -468,6 +548,7 @@ class SQLiteDeviceRepository:
     def __exit__(self, exc_type, exc, traceback):
         self.close()
 
+    @_db_operation
     def import_approval_catalog(self, path: str | Path, *, source_version: str = "") -> int:
         path = Path(path)
         suffix = path.suffix.lower()
@@ -505,10 +586,12 @@ class SQLiteDeviceRepository:
                              "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (source_version,))
         return count
 
+    @_db_operation
     def get_catalog_version(self) -> str | None:
         row = self._db.execute("SELECT value FROM catalog_meta WHERE key='source_version'").fetchone()
         return row[0] if row else None
 
+    @_db_operation
     def match_approval_catalog(
         self, approval_no: str, approval_date: str, model_code: str, maker: str = "",
     ) -> list[ApprovalCatalogEntry]:
@@ -548,10 +631,12 @@ class SQLiteDeviceRepository:
                     if _model_key(r["model_code"]) == model and _similarity(number, r["approval_no_norm"]) >= 0.75]
         return [_entry(r) for r in _prefer_company(best, maker)]
 
+    @_db_operation
     def exists(self, serial_no: str) -> bool:
         row = self._db.execute("SELECT 1 FROM devices WHERE serial_no=? AND is_registered=1", (serial_no.strip(),))
         return row.fetchone() is not None
 
+    @_db_operation
     def get_device_id(self, serial_no: str) -> int | None:
         row = self._db.execute("SELECT id FROM devices WHERE serial_no=?", (serial_no.strip(),)).fetchone()
         return row["id"] if row is not None else None
@@ -560,6 +645,7 @@ class SQLiteDeviceRepository:
         row = self._device_row(clean_serial)
         return _record(row) if row else None
 
+    @_db_operation
     def get_by_serial(self, serial_no: str) -> DeviceRecord | None:
         return self._device_by_serial(serial_no.strip())
 
@@ -578,13 +664,17 @@ class SQLiteDeviceRepository:
         """, (serial, default_model_code.strip() or "UNREGISTERED", now, now))
         return self._device_row(serial)
 
+    @_db_operation
     def ensure_device(self, serial_no: str, *, default_model_code: str = "UNREGISTERED") -> DeviceRecord:
+        _valid_utf8_str(serial_no, "INVALID_RECORD")
+        _valid_utf8_str(default_model_code, "INVALID_RECORD")
         if not _nonblank(serial_no):
             raise DatabaseError("INVALID_RECORD", "일련번호가 비어 있음")
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             return _record(self._ensure_device_row(serial_no.strip(), default_model_code))
 
+    @_db_operation
     def list_serial_templates(self, serial_no: str) -> list[TemplateSpec]:
         rows = self._db.execute("""
             SELECT t.* FROM serial_templates t JOIN devices d ON d.id=t.device_id
@@ -592,8 +682,12 @@ class SQLiteDeviceRepository:
         """, (serial_no.strip(),))
         return [_template(row) for row in rows]
 
+    @_db_operation
     def upsert_serial_template(self, serial_no: str, template: TemplateSpec, *,
                                bump_revision_on_change: bool = True) -> TemplateSpec:
+        # Older editors use -1 for a template that has not yet been saved.
+        if isinstance(template, TemplateSpec) and type(template.revision) is int and template.revision == -1:
+            template = replace(template, revision=1)
         _validate_template(serial_no, template)
         fields = [asdict(field) for field in template.fields]
         with self._db:
@@ -604,20 +698,21 @@ class SQLiteDeviceRepository:
                 SELECT revision, panel_mode, canon_w, canon_h, fields_json
                 FROM serial_templates WHERE device_id=? AND template_key=?
             """, key).fetchone()
-            revision = max(1, template.revision)
+            revision = template.revision
             if previous is not None:
                 revision = previous["revision"]
                 old_fields = json.loads(previous["fields_json"])
                 counts = {f["field_key"]: f.get("caution_count", 0) for f in old_fields}
                 for field in fields:
                     field["caution_count"] = max(counts.get(field["field_key"], 0), field["caution_count"])
-                old_boxes = {f["field_key"]: tuple(f["rel_box"]) for f in old_fields}
                 if bump_revision_on_change and (
                     previous["panel_mode"] != template.panel_mode or previous["canon_w"] != template.canon_w
                     or previous["canon_h"] != template.canon_h
-                    or old_boxes != {f.field_key: tuple(f.rel_box) for f in template.fields}
+                    or _field_geometry(old_fields) != _field_geometry(fields)
                 ):
                     revision += 1
+                    if not _valid_sqlite_int(revision):
+                        raise DatabaseError("INVALID_TEMPLATE", "LCD template revision limit reached")
             now = _now()
             self._db.execute("""
                 INSERT INTO serial_templates(device_id, template_key, revision, panel_mode, canon_w, canon_h,
@@ -633,6 +728,7 @@ class SQLiteDeviceRepository:
             saved = self._db.execute("SELECT * FROM serial_templates WHERE device_id=? AND template_key=?", key)
             return _template(saved.fetchone())
 
+    @_db_operation
     def delete_serial_template(self, serial_no: str, template_key: str) -> None:
         with self._db:
             deleted = self._db.execute("""
@@ -659,6 +755,7 @@ class SQLiteDeviceRepository:
             return _category(number, record.device_name)
         return categories.pop() if len(categories) == 1 else "generic"
 
+    @_db_operation
     def lookup_for_exam(self, serial_no: str) -> tuple[DeviceRecord | None, ModelSpec]:
         record = self._device_by_serial(serial_no.strip())
         if record is None:
@@ -675,6 +772,7 @@ class SQLiteDeviceRepository:
             return record, next(s for s in specs if s.model_code == "SAMPLING_STD")
         return record, DEFAULT_GENERIC_SPEC
 
+    @_db_operation
     def resolve_exam_target(self, serial_no: str, *, model_code_hint: str = "") -> ExamTarget:
         clean_serial = serial_no.strip()
         record = self._device_by_serial(clean_serial)
@@ -705,6 +803,7 @@ class SQLiteDeviceRepository:
             discovery_spec = ModelSpec("GENERIC_DEFAULT", category, (ScreenRule("generic_main", label, "number"),))
         return ExamTarget(clean_serial, record, discovery_spec, registered, "open_discovery", (), category)
 
+    @_db_operation
     def search(self, query: str) -> list[DeviceRecord]:
         query = query.strip()
         if not query:
@@ -720,24 +819,36 @@ class SQLiteDeviceRepository:
             """, {"q": query})
         return [_record(row) for row in rows]
 
-    def register_device(self, record: DeviceRecord, past_dates: list[str]) -> DeviceRecord:
+    @_db_operation
+    def register_device(self, record: DeviceRecord, past_dates: list[str], *,
+                        overwrite_existing: bool = True) -> DeviceRecord | tuple[DeviceRecord, bool]:
+        """Return the saved record, or (existing, False) when a protected registration wins."""
         if not isinstance(record, DeviceRecord) or not (_nonblank(record.serial_no) and _nonblank(record.model_code)):
             raise DatabaseError("INVALID_RECORD", "일련번호와 모델명이 필요함")
         data = asdict(record)
         extra = data.pop("extra_fields")
-        if (extra is not None and not _string_map(extra)) or not all(
-            isinstance(data[k], str) for k in ("device_name", "maker", "approval_no", "approval_date", "acquisition_date")
-        ):
+        if (extra is not None and not _string_map(extra)) or not isinstance(past_dates, (tuple, list)):
             raise DatabaseError("INVALID_RECORD", "잘못된 기기 필드")
+        for key, value in data.items():
+            if key in ("first_exam_date", "last_exam_date") and value is None:
+                continue
+            _valid_utf8_str(value, "INVALID_RECORD")
+        for key, value in (extra or {}).items():
+            _valid_utf8_str(key, "INVALID_RECORD")
+            _valid_utf8_str(value, "INVALID_RECORD")
+        for day in past_dates:
+            _valid_utf8_str(day, "INVALID_RECORD")
         data.update(serial_no=record.serial_no.strip(), model_code=record.model_code.strip(),
                     approval_date=_date_text(record.approval_date) or record.approval_date.strip(),
                     acquisition_date=_date_text(record.acquisition_date) or record.acquisition_date.strip(),
                     extra_fields_json=_json(extra) if extra is not None else None)
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
-            prior = self._db.execute("SELECT first_exam_date, last_exam_date FROM devices WHERE serial_no=?",
-                                     (data["serial_no"],)).fetchone()
-            dates = [day for d in (*past_dates, record.first_exam_date, record.last_exam_date, *(prior or ()))
+            prior = self._device_row(data["serial_no"])
+            if prior is not None and prior["is_registered"] and not overwrite_existing:
+                return _record(prior), False
+            prior_dates = (prior["first_exam_date"], prior["last_exam_date"]) if prior else ()
+            dates = [day for d in (*past_dates, record.first_exam_date, record.last_exam_date, *prior_dates)
                      if isinstance(d, str) and (day := _date_text(d, strict=True))]
             data.update(first_exam_date=min(dates, default=None), last_exam_date=max(dates, default=None), now=_now())
             self._db.execute("""
@@ -753,7 +864,10 @@ class SQLiteDeviceRepository:
             """, data)
             return _record(self._db.execute("SELECT * FROM devices WHERE serial_no=?", (data["serial_no"],)).fetchone())
 
+    @_db_operation
     def update_serial(self, old_serial: str, new_serial: str) -> None:
+        _valid_utf8_str(old_serial, "INVALID_RECORD")
+        _valid_utf8_str(new_serial, "INVALID_RECORD")
         if not (_nonblank(old_serial) and _nonblank(new_serial)):
             raise DatabaseError("INVALID_RECORD", "일련번호가 비어 있음")
         with self._db:
@@ -761,13 +875,17 @@ class SQLiteDeviceRepository:
                 changed = self._db.execute("UPDATE devices SET serial_no=?, updated_at=? WHERE serial_no=?",
                                            (new_serial.strip(), _now(), old_serial.strip()))
             except sqlite3.IntegrityError as exc:
-                raise DatabaseError("DUPLICATE_SERIAL", "이미 등록된 일련번호") from exc
+                if exc.sqlite_errorname == "SQLITE_CONSTRAINT_UNIQUE":
+                    raise DatabaseError("DUPLICATE_SERIAL", "이미 등록된 일련번호") from exc
+                raise
             if not changed.rowcount:
                 raise DatabaseError("DEVICE_NOT_FOUND", "기기를 찾을 수 없음")
 
+    @_db_operation
     def list_model_specs(self) -> list[ModelSpec]:
         return [_spec(row) for row in self._db.execute("SELECT * FROM model_specs ORDER BY model_code")]
 
+    @_db_operation
     def find_model_spec(self, model_code: str) -> ModelSpec | None:
         code = model_code.strip()
         if not code or code == "GENERIC_DEFAULT":
@@ -779,9 +897,11 @@ class SQLiteDeviceRepository:
         return next((spec for spec in self.list_model_specs()
                      if spec.model_code != "GENERIC_DEFAULT" and _model_key(spec.model_code) == key), None)
 
+    @_db_operation
     def has_model_spec(self, model_code: str) -> bool:
         return self.find_model_spec(model_code) is not None
 
+    @_db_operation
     def upsert_model_spec(self, spec: ModelSpec) -> None:
         if not (isinstance(spec, ModelSpec) and _nonblank(spec.model_code)
                 and spec.category in ("sampling", "dust", "generic")
@@ -795,6 +915,7 @@ class SQLiteDeviceRepository:
                     screen_rules_json=excluded.screen_rules_json, updated_at=excluded.updated_at
             """, (spec.model_code.strip(), spec.category, _json([asdict(r) for r in spec.screen_rules]), _now()))
 
+    @_db_operation
     def record_exam(
         self, serial_no: str, exam_date: str, photo_first: str, values: list[str], sha256_by_name: dict[str, str],
         *, edits: Sequence[ValueEdit] = (),
@@ -836,6 +957,7 @@ class SQLiteDeviceRepository:
                                  (_json(fields), _now(), row["id"]))
                 return
 
+    @_db_operation
     def get_pending_lcd_exam_snapshot(
         self, serial_no: str, session_uuid: str, *, export_last_exam_date_override: str | None = None,
     ) -> tuple[int, DeviceRecord, str, list[str], dict[str, str], list[str]] | None:
@@ -860,12 +982,40 @@ class SQLiteDeviceRepository:
         return (row["log_id"], replace(device, last_exam_date=previous), row["exam_date"],
                 snap.get("photo_names", list(hashes)), values, snap.get("sha256_list", list(hashes.values())))
 
+    @_db_operation
     def get_lcd_exam_photo_first(self, exam_log_id: int) -> str:
         row = self._db.execute("SELECT photo_first FROM exam_logs WHERE id=?", (exam_log_id,)).fetchone()
         if row is None:
             raise DatabaseError("EXAM_LOG_NOT_FOUND", "검사 기록을 찾을 수 없음")
         return row["photo_first"]
 
+    def _validate_live_fields(self, device_id, chunks):
+        templates = {}
+        for chunk in chunks:
+            if chunk.review_action == "excluded":
+                continue
+            key = chunk.template_key
+            if key not in templates:
+                row = self._db.execute(
+                    "SELECT revision, fields_json FROM serial_templates WHERE device_id=? AND template_key=?",
+                    (device_id, key),
+                ).fetchone()
+                templates[key] = None if row is None else (
+                    row["revision"], {f.field_key: f for f in _template_fields(row["fields_json"])}
+                )
+            if templates[key] is None:
+                continue  # Standalone repository callers may record untemplated readings.
+            revision, fields = templates[key]
+            field = fields.get(chunk.field_key)
+            if (chunk.template_revision != revision or field is None
+                    or not re.fullmatch(field.format_regex, chunk.final_value)
+                    or (chunk.convert, chunk.export_csv, chunk.export_order) !=
+                       (field.convert, field.export_csv, field.export_order)):
+                raise DatabaseError("STALE_REVIEW_ITEM", "현재 템플릿과 일치하지 않는 판독값")
+            if chunk.review_action == "auto_confirmed" and field.caution_count > 0:
+                raise DatabaseError("CAUTION_REQUIRES_MANUAL_REVIEW", "주의 필드는 수동 확인이 필요함")
+
+    @_db_operation
     def finalize_lcd_exam(
         self, *, session_uuid: str, serial_no: str, exam_date: str, photo_first: str,
         formatted_values: Sequence[str], sha256_by_name: dict[str, str], chunks: Sequence[ChunkReviewItem],
@@ -881,9 +1031,22 @@ class SQLiteDeviceRepository:
         values = list(formatted_values)
         if not all(_nonblank(v) and "\n" not in v and "\r" not in v for v in values):
             raise DatabaseError("INVALID_RECORD", "LCD 판독값은 비어 있지 않은 한 줄 문자열이어야 함")
+        for value in (session_uuid, serial_no, photo_first, *values, *sha256_by_name, *sha256_by_name.values()):
+            _valid_utf8_str(value, "INVALID_RECORD")
+        if export_last_exam_date_override is not None:
+            _valid_utf8_str(export_last_exam_date_override, "INVALID_RECORD")
+        if expected_device_id is not None and not _valid_sqlite_int(expected_device_id):
+            if type(expected_device_id) is int and expected_device_id <= 0:
+                raise DatabaseError("DEVICE_SERIAL_CHANGED", "세션 중 기기 일련번호가 변경됨")
+            raise DatabaseError("INVALID_RECORD", "Invalid device ID")
         chunks = tuple(chunks)
+        review_rows = {}
         for chunk in chunks:
             _validate_chunk(chunk)
+            key = (chunk.photo_index, chunk.field_key)
+            if key in review_rows:
+                raise DatabaseError("INVALID_CHUNK_READING", "Duplicate LCD field in one photo")
+            review_rows[key] = (chunk.final_value, chunk.review_action, chunk.exclude_reason)
         final_values = _named_export_values(chunks, values)
         serial = serial_no.strip()
         session = session_uuid.strip()
@@ -903,7 +1066,13 @@ class SQLiteDeviceRepository:
                     raise DatabaseError("SESSION_CONFLICT", "다른 기기에 저장된 검사 세션")
                 hashes = json.loads(existing["sha256_json"])
                 snap = json.loads(existing["export_snapshot_json"] or "{}")
+                saved_rows = self._db.execute("""
+                    SELECT photo_index, field_key, final_value, review_action, exclude_reason
+                    FROM exam_chunk_readings WHERE exam_log_id=?
+                """, (existing["id"],))
+                saved_review = {(i, field): (value, action, reason) for i, field, value, action, reason in saved_rows}
                 if (day != existing["exam_date"] or photo_first != existing["photo_first"]
+                        or saved_review != review_rows
                         or values != json.loads(existing["values_json"]) or hashes != sha256_by_name
                         or (snap.get("final_values") is not None and snap["final_values"] != final_values)
                         or list(sha256_by_name.values()) != snap.get("sha256_list", list(hashes.values()))):
@@ -917,13 +1086,7 @@ class SQLiteDeviceRepository:
                     raise DatabaseError("DEVICE_NOT_FOUND", "기기를 찾을 수 없음")
                 device = self._ensure_device_row(serial)
             device_id = device["id"]
-            auto_fields = {(c.template_key, c.field_key) for c in chunks if c.review_action == "auto_confirmed"}
-            if auto_fields:
-                for row in self._db.execute("SELECT template_key, fields_json FROM serial_templates WHERE device_id=?",
-                                            (device_id,)):
-                    for field in json.loads(row["fields_json"]):
-                        if (row["template_key"], field["field_key"]) in auto_fields and field.get("caution_count", 0) > 0:
-                            raise DatabaseError("CAUTION_REQUIRES_MANUAL_REVIEW", "주의 필드는 수동 확인이 필요함")
+            self._validate_live_fields(device_id, chunks)
             snapshot_record = _record(device)
             prev_last_exam_date = snapshot_record.last_exam_date
             snapshot = {"prev_last_exam_date": prev_last_exam_date, "exam_date": day,
@@ -959,12 +1122,14 @@ class SQLiteDeviceRepository:
             previous = _export_previous_date(snapshot, None)
             return exam_log_id, previous, _record(self._device_row(serial))
 
+    @_db_operation
     def mark_exam_exported(self, exam_log_id: int) -> None:
         with self._db:
             changed = self._db.execute("UPDATE exam_logs SET export_state='exported' WHERE id=?", (exam_log_id,))
             if not changed.rowcount:
                 raise DatabaseError("EXAM_LOG_NOT_FOUND", "검사 기록을 찾을 수 없음")
 
+    @_db_operation
     def list_lcd_exam_summaries(self, serial_no: str = "") -> list[LcdExamSummaryRow]:
         query = """
             SELECT l.id, l.session_uuid, d.serial_no, l.exam_date, l.photo_first, l.export_state, l.values_json
@@ -978,7 +1143,10 @@ class SQLiteDeviceRepository:
                                   row["photo_first"], row["export_state"], tuple(json.loads(row["values_json"])))
                 for row in rows]
 
+    @_db_operation
     def list_exam_chunks_metadata(self, exam_log_id: int) -> list[dict[str, object]]:
+        if not _valid_sqlite_int(exam_log_id):
+            raise DatabaseError("INVALID_RECORD", "Invalid exam log ID")
         rows = self._db.execute("""
             SELECT id, photo_index, template_key, template_revision, field_key, gate_verdict, ai_raw_value,
                    final_value, review_action, exclude_reason, rot_cw, lcd_box_ltrb_json, source_sha256
@@ -986,12 +1154,16 @@ class SQLiteDeviceRepository:
         """, (exam_log_id,))
         return [dict(row) for row in rows]
 
+    @_db_operation
     def get_chunk_png(self, chunk_reading_id: int) -> bytes:
+        if not _valid_sqlite_int(chunk_reading_id):
+            raise DatabaseError("CHUNK_NOT_FOUND", "Invalid LCD chunk ID")
         row = self._db.execute("SELECT chunk_png FROM exam_chunk_readings WHERE id=?", (chunk_reading_id,)).fetchone()
         if row is None:
             raise DatabaseError("CHUNK_NOT_FOUND", "LCD 판독 이미지를 찾을 수 없음")
         return row["chunk_png"]
 
+    @_db_operation
     def list_human_corrections(self, serial_no: str = "") -> list[HumanCorrectionRecord]:
         query = """
             SELECT h.id, h.chunk_reading_id, h.wrong_value, h.fixed_value, h.gate_verdict, h.created_at

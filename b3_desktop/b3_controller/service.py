@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 from b3_cropper.contracts import (
-    ApprovalCatalogEntry, B3Error, ConvertMode, DeviceRecord, ExamSessionReadResult, ExamTarget,
-    ExportRow, IngestPageResult, MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, PreAICheckResult,
+    ApprovalCatalogEntry, B3Error, ConvertMode, CropError, DeviceRecord, ExamSessionReadResult, ExamTarget,
+    ExportRow, IngestPageResult, LocalCrop, MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, PreAICheckResult,
     SafeImage, TemplateSpec, TileSheetBundle, ValueEdit, ValueStatus, _read_preset,
 )
 
@@ -25,12 +25,23 @@ ExamSession: TypeAlias = tuple[
     str, str, MaskedBatch, Sequence[tuple[str, ConvertMode] | PhotoValue], str | None, Sequence[ValueEdit],
 ]
 _CATALOG_FIELDS = {"maker", "device_name", "model_code", "approval_no", "approval_date"}
+_INVALID_PAGE_MESSAGE = "유효한 페이지 번호를 입력해 주세요."
 _NOTICE = re.compile(r"제\s*(20\d{2})-(\d+)호|(?<!\d)(20\d{2})\.\s*(\d{1,2})(?!\d)")
 _EXAM_DATE = re.compile(r"(\d{4})\s*([./-])\s*(\d{1,2})\s*\2\s*(\d{1,2})")
 
 
 class ControllerError(B3Error):
     """An exam cannot be finalized with the supplied inputs."""
+
+
+def _utf8_text(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def _apply_catalog(record: DeviceRecord, entry: ApprovalCatalogEntry) -> DeviceRecord:
@@ -90,6 +101,18 @@ def _field_crops(bundle: PageCropBundle) -> dict[str, bytes]:
         crops[bundle.serial_crop.field_key] = bundle.serial_crop.png_bytes
     crops.update({re.sub(r"_p\d+$", "", crop.tag): crop.clean_png_bytes for crop in bundle.ai_crops})
     return crops
+
+
+def _page_for_review(
+    bundle: PageCropBundle, serial: str | None, warnings: tuple[str, ...],
+    record: DeviceRecord | None = None, serial_status: ValueStatus = "needs_check",
+) -> IngestPageResult:
+    crops = _field_crops(bundle)
+    statuses: dict[str, ValueStatus] = dict.fromkeys(crops, "needs_check")
+    if bundle.serial_crop is not None and serial_status == "failed":
+        statuses[bundle.serial_crop.field_key] = "failed"
+    return IngestPageResult(bundle.page_index, serial, "needs_check", record, warnings=warnings,
+                            field_crops=crops, field_statuses=statuses)
 
 
 class ExamController:
@@ -180,32 +203,68 @@ class ExamController:
         self, pdf_path: str | Path, preset: str | Path | None = None,
         *, user_dir: str | Path | None = None,
     ) -> list[IngestPageResult]:
-        bundles = self._cropper.crop_document(pdf_path, preset, user_dir=user_dir)
+        effective_user_dir = self._user_preset_dir if user_dir is None else user_dir
+        bundles = self._cropper.crop_document(pdf_path, preset, user_dir=effective_user_dir)
         return [self._ingest_page(bundle) for bundle in bundles]
 
+    def ingest_page_with_serial(
+        self, pdf_path: str | Path, page_index: int, serial_no: str,
+        preset: str | Path | None = None, *, user_dir: str | Path | None = None,
+        force_read: bool = False,
+    ) -> IngestPageResult:
+        """Resume one zero-based page using the serial confirmed by the operator."""
+        if type(page_index) is not int or page_index < 0:
+            raise ControllerError("PAGE_OUT_OF_RANGE", _INVALID_PAGE_MESSAGE)
+        if not _utf8_text(serial_no) or not serial_no.strip():
+            raise ControllerError("INVALID_SERIAL", "유효한 기기 일련번호를 입력해 주세요.")
+        clean_serial = serial_no.strip()
+        effective_user_dir = self._user_preset_dir if user_dir is None else user_dir
+        crop = self._cropper.crop_document
+        try:
+            bundles = crop(pdf_path, preset, user_dir=effective_user_dir, page_indices=(page_index,))
+        except TypeError as exc:
+            if "unexpected keyword argument 'page_indices'" not in str(exc):
+                raise
+            bundles = crop(pdf_path, preset, user_dir=effective_user_dir)
+        except CropError as exc:
+            if exc.code == "PAGE_OUT_OF_RANGE":
+                raise ControllerError(exc.code, _INVALID_PAGE_MESSAGE) from exc
+            raise
+        bundle = next((item for item in bundles if item.page_index == page_index), None)
+        if bundle is None:
+            raise ControllerError("PAGE_OUT_OF_RANGE", _INVALID_PAGE_MESSAGE)
+        key_crop = bundle.serial_crop
+        if key_crop is None or {"TABLE_NOT_FOUND", "TABLE_LAYOUT_MISMATCH"}.intersection(bundle.warnings):
+            return _page_for_review(bundle, clean_serial, bundle.warnings or ("MISSING_SERIAL_CROP",))
+        if not force_read and self._repo.exists(clean_serial):
+            return self._skip_existing(bundle, clean_serial, key_crop)
+        return self._ingest_new(bundle, key_crop.field_key, clean_serial, "auto", force_read=force_read)
+
+    def _skip_existing(self, bundle: PageCropBundle, serial: str, key_crop: LocalCrop) -> IngestPageResult:
+        record, _ = self._repo.lookup_for_exam(serial)
+        return IngestPageResult(bundle.page_index, serial, "skipped_existing", record,
+                                warnings=bundle.warnings, field_crops={key_crop.field_key: key_crop.png_bytes},
+                                field_statuses={key_crop.field_key: "auto"})
+
     def _ingest_page(self, bundle: PageCropBundle) -> IngestPageResult:
-        index, warnings, key_crop = bundle.page_index, bundle.warnings, bundle.serial_crop
+        warnings, key_crop = bundle.warnings, bundle.serial_crop
         if "TABLE_NOT_FOUND" in warnings or key_crop is None:
-            crops = _field_crops(bundle)
-            return IngestPageResult(
-                index, None, "needs_check", warnings=warnings or ("MISSING_SERIAL_CROP",),
-                field_crops=crops, field_statuses=dict.fromkeys(crops, "needs_check"),
-            )
+            return _page_for_review(bundle, None, warnings or ("MISSING_SERIAL_CROP",))
 
         key = key_crop.field_key
         reading = self._ocr.read_crops((key_crop,), only={key})
         raw, status = reading.get(key, ("", "needs_check"))
+        if not _utf8_text(raw):
+            raise ControllerError("INVALID_SERIAL", "유효한 기기 일련번호를 입력해 주세요.")
         serial = raw.strip()
         if not serial:
-            crops = _field_crops(bundle)
-            statuses: dict[str, ValueStatus] = dict.fromkeys(crops, "needs_check")
-            statuses[key] = "failed" if status == "failed" else "needs_check"
-            return IngestPageResult(index, None, "needs_check", warnings=(*warnings, "EMPTY_SERIAL"),
-                                    field_crops=crops, field_statuses=statuses)
+            return _page_for_review(bundle, None, (*warnings, "EMPTY_SERIAL"), serial_status=status)
         if self._repo.exists(serial):
+            if status == "auto":
+                return self._skip_existing(bundle, serial, key_crop)
             record, _ = self._repo.lookup_for_exam(serial)
-            return IngestPageResult(index, serial, "skipped_existing", record, warnings=warnings,
-                                    field_crops={key: key_crop.png_bytes}, field_statuses={key: status})
+            return _page_for_review(bundle, serial, (*warnings, "SERIAL_NEEDS_CHECK", "EXISTING_SERIAL_CANDIDATE"),
+                                    record, status)
         return self._ingest_new(bundle, key, serial, status)
 
     def _pre_ai_check(
@@ -249,7 +308,7 @@ class ExamController:
             if field_key == "past_dates":
                 try:
                     rows = self._vision.read_past_dates(crop)
-                except TimeoutError:
+                except Exception:
                     statuses[field_key] = "needs_check"
                     continue
                 statuses.setdefault(field_key, "auto")
@@ -260,7 +319,10 @@ class ExamController:
                     else:
                         statuses[field_key] = "needs_check"
             else:
-                fields[field_key] = self._vision.read_field_crop(crop, field_key)
+                try:
+                    fields[field_key] = self._vision.read_field_crop(crop, field_key)
+                except Exception:
+                    fields[field_key] = ("", "needs_check")
 
         values = {}
         for name, (raw, status) in fields.items():
@@ -276,6 +338,7 @@ class ExamController:
 
     def _ingest_new(
         self, bundle: PageCropBundle, key: str, serial: str, serial_status: ValueStatus,
+        *, force_read: bool = False,
     ) -> IngestPageResult:
         warnings = list(bundle.warnings)
         values, statuses, past_dates = self._read_new_fields(bundle, key, warnings)
@@ -316,7 +379,13 @@ class ExamController:
         if unchecked or statuses.get("acquisition_date") != "auto" or not record.model_code:
             warnings.append("FIELD_NEEDS_CHECK")
         if not warnings:
-            record = self._repo.register_device(record, past_dates)
+            registered = self._repo.register_device(record, past_dates, overwrite_existing=force_read)
+            if isinstance(registered, tuple):
+                existing, _ = registered
+                return IngestPageResult(bundle.page_index, serial, "skipped_existing", existing, warnings=(),
+                                        field_crops={key: bundle.serial_crop.png_bytes} if bundle.serial_crop else {},
+                                        field_statuses={key: "auto"})
+            record = registered
         return IngestPageResult(
             bundle.page_index, serial, "needs_check" if warnings else "registered_new", record,
             catalog_candidates=tuple(candidates) if len(candidates) > 1 else (), warnings=tuple(warnings),
