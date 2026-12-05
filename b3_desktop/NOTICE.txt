@@ -1,0 +1,56 @@
+THIRD-PARTY OPEN SOURCE SOFTWARE NOTICES
+========================================
+
+This product includes open-source software and model weights governed by permissive
+and weak-copyleft licenses. Full license texts and copyright notices follow below.
+
+1. PaddleOCR PP-OCRv5 Korean Mobile Recognition Model (korean_PP-OCRv5_rec_mobile)
+   Copyright (c) PaddlePaddle Authors. All Rights Reserved.
+   Licensed under the Apache License, Version 2.0.
+   Source: https://github.com/PaddlePaddle/PaddleOCR
+
+2. OpenCV (opencv-python-headless)
+   Copyright (C) 2000-2026, Intel Corporation, Willow Garage Inc., Itseez Inc., OpenCV Foundation.
+   Licensed under the Apache License, Version 2.0 (packaging under MIT License).
+   Note: Pre-built wheels optionally include dynamically linked FFmpeg libraries licensed under
+   the GNU Lesser General Public License (LGPL) version 2.1 or later (https://ffmpeg.org/).
+   This application does not modify OpenCV or FFmpeg and may omit unused video codec binaries.
+
+3. ONNX Runtime (onnxruntime)
+   Copyright (c) Microsoft Corporation. All rights reserved.
+   Licensed under the MIT License.
+
+4. pypdfium2 and PDFium
+   pypdfium2: Copyright (c) pypdfium2-team. Licensed under Apache-2.0 OR BSD-3-Clause.
+   PDFium: Copyright 2014 The PDFium Authors. Licensed under BSD-3-Clause License.
+
+5. NumPy
+   Copyright (c) 2005-2026, NumPy Developers. All rights reserved.
+   Licensed under the BSD 3-Clause License.
+
+6. Pillow (PIL Fork)
+   Copyright (c) 1997-2011 by Secret Labs AB; Copyright (c) 1995-2011 by Fredrik Lundh;
+   Copyright (c) 2010-2026 Jeffrey A. Clark and contributors.
+   Licensed under the MIT-CMU License.
+
+------------------------------------------------------------------------
+Apache License, Version 2.0 (Summary Reference)
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use these components except in compliance with the License.
+You may obtain a copy of the License at: http://www.apache.org/licenses/LICENSE-2.0
+Unless required by applicable law or agreed to in writing, software distributed under
+the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.
+
+MIT License
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+and associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute,
+sublicense, and/or sell copies of the Software, subject to inclusion of the above copyright
+notice and this permission notice in all copies or substantial portions of the Software.
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+
+BSD 3-Clause License
+Redistribution and use in source and binary forms, with or without modification, are permitted
+provided that source/binary redistributions retain copyright notices, conditions, and disclaimer,
+and neither the names of copyright holders nor contributors are used to endorse derived products
+without specific prior written permission.

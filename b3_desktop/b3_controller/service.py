@@ -1,0 +1,337 @@
+import hashlib
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
+from datetime import date
+from pathlib import Path
+from typing import Literal, TypeAlias
+
+from b3_cropper.contracts import (
+    ApprovalCatalogEntry, B3Error, ConvertMode, DeviceRecord, ExportRow, IngestPageResult,
+    MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, SafeImage, ValueEdit, ValueStatus,
+)
+
+from .protocols import DeviceRepository, DocCropper, Exporter, LocalOCREngine, PhotoMasker, VisionAIClient
+
+NoticeFetcher = Callable[[str, float], str]
+ExamSession: TypeAlias = tuple[
+    str, str, MaskedBatch, Sequence[tuple[str, ConvertMode] | PhotoValue], str | None, Sequence[ValueEdit],
+]
+_CATALOG_FIELDS = {"maker", "device_name", "model_code", "approval_no", "approval_date"}
+_NOTICE = re.compile(r"제\s*(20\d{2})-(\d+)호|(?<!\d)(20\d{2})\.\s*(\d{1,2})(?!\d)")
+_EXAM_DATE = re.compile(r"(\d{4})\s*([./-])\s*(\d{1,2})\s*\2\s*(\d{1,2})")
+
+
+class ControllerError(B3Error):
+    """An exam cannot be finalized with the supplied inputs."""
+
+
+def _apply_catalog(record: DeviceRecord, entry: ApprovalCatalogEntry) -> DeviceRecord:
+    maker = "".join(record.maker.casefold().split())
+    manufacturer = "".join(entry.manufacturer.casefold().split())
+    matches = maker and manufacturer and (maker in manufacturer or manufacturer in maker)
+    return replace(
+        record, approval_no=entry.approval_no,
+        approval_date=_normalized_day(entry.approval_date) or entry.approval_date,
+        device_name=entry.device_name, model_code=entry.model_code,
+        maker=entry.manufacturer if matches else entry.importer or record.maker,
+    )
+
+
+@dataclass(frozen=True)
+class _Notice:
+    family: Literal["month", "issue"]
+    version: tuple[int, int]
+    token: str
+
+
+def _latest_notice(text: str) -> _Notice | None:
+    latest = None
+    for match in _NOTICE.finditer(text):
+        notice_year, issue, month_year, month = match.groups()
+        if month is not None:
+            if not 1 <= int(month) <= 12:
+                continue
+            notice = _Notice("month", (int(month_year), int(month)), f"{month_year}.{int(month):02}")
+        else:
+            notice = _Notice("issue", (int(notice_year), int(issue)), f"제{notice_year}-{issue}호")
+        # Issue numbers and calendar months have independent sequences. For the
+        # same year use the first published token's family when both are present.
+        if latest is None or notice.version[0] > latest.version[0] or (
+            notice.family == latest.family and notice.version > latest.version
+        ):
+            latest = notice
+    return latest
+
+
+def _normalized_day(value: str) -> str | None:
+    text = value.strip() if isinstance(value, str) else ""
+    if "." in text[:-1]:
+        text = text.removesuffix(".")
+    match = _EXAM_DATE.fullmatch(text)
+    if match:
+        try:
+            return date(*map(int, match.group(1, 3, 4))).isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def _field_crops(bundle: PageCropBundle) -> dict[str, bytes]:
+    crops = {crop.field_key: crop.png_bytes for crop in bundle.local_crops}
+    if bundle.serial_crop is not None:
+        crops[bundle.serial_crop.field_key] = bundle.serial_crop.png_bytes
+    crops.update({re.sub(r"_p\d+$", "", crop.tag): crop.clean_png_bytes for crop in bundle.ai_crops})
+    return crops
+
+
+class ExamController:
+    def __init__(
+        self, *, cropper: DocCropper, ocr: LocalOCREngine, repo: DeviceRepository,
+        masker: PhotoMasker, vision: VisionAIClient, exporter: Exporter,
+        notice_fetcher: NoticeFetcher | None = None,
+    ) -> None:
+        self._cropper = cropper
+        self._ocr = ocr
+        self._repo = repo
+        self._masker = masker
+        self._vision = vision
+        self._exporter = exporter
+        self._notice_fetcher = notice_fetcher
+
+    def ingest_pdf(
+        self, pdf_path: str | Path, preset: str | Path | None = None,
+        *, user_dir: str | Path | None = None,
+    ) -> list[IngestPageResult]:
+        bundles = self._cropper.crop_document(pdf_path, preset, user_dir=user_dir)
+        return [self._ingest_page(bundle) for bundle in bundles]
+
+    def _ingest_page(self, bundle: PageCropBundle) -> IngestPageResult:
+        index, warnings, key_crop = bundle.page_index, bundle.warnings, bundle.serial_crop
+        if "TABLE_NOT_FOUND" in warnings or key_crop is None:
+            crops = _field_crops(bundle)
+            return IngestPageResult(
+                index, None, "needs_check", warnings=warnings or ("MISSING_SERIAL_CROP",),
+                field_crops=crops, field_statuses=dict.fromkeys(crops, "needs_check"),
+            )
+
+        key = key_crop.field_key
+        reading = self._ocr.read_crops((key_crop,), only={key})
+        raw, status = reading.get(key, ("", "needs_check"))
+        serial = raw.strip()
+        if not serial:
+            crops = _field_crops(bundle)
+            statuses: dict[str, ValueStatus] = dict.fromkeys(crops, "needs_check")
+            statuses[key] = "failed" if status == "failed" else "needs_check"
+            return IngestPageResult(index, None, "needs_check", warnings=(*warnings, "EMPTY_SERIAL"),
+                                    field_crops=crops, field_statuses=statuses)
+        if self._repo.exists(serial):
+            record, _ = self._repo.lookup_for_exam(serial)
+            return IngestPageResult(index, serial, "skipped_existing", record, warnings=warnings,
+                                    field_crops={key: key_crop.png_bytes}, field_statuses={key: status})
+        return self._ingest_new(bundle, key, serial, status)
+
+    def _read_new_fields(
+        self, bundle: PageCropBundle, key: str,
+    ) -> tuple[dict[str, str], dict[str, ValueStatus], list[str]]:
+        fields = self._ocr.read_crops(bundle.local_crops, exclude={key})
+        acquisition = next((c for c in bundle.local_crops if c.field_key == "acquisition_date"), None)
+        if acquisition is not None:
+            raw, status = fields.get("acquisition_date", ("", "needs_check"))
+            if status != "auto" or _normalized_day(raw) is None:
+                png = acquisition.png_bytes
+                image = SafeImage(f"acquisition_date_p{bundle.page_index}", png, hashlib.sha256(png).hexdigest())
+                fields["acquisition_date"] = self._vision.read_field_crop(image, "acquisition_date")
+
+        statuses: dict[str, ValueStatus] = {crop.field_key: "needs_check" for crop in bundle.local_crops}
+        past_dates = []
+        for crop in bundle.ai_crops:
+            field_key = re.sub(r"_p\d+$", "", crop.tag)
+            if field_key == "past_dates":
+                statuses[field_key] = "auto"
+                for day, status in self._vision.read_past_dates(crop):
+                    normalized = _normalized_day(day)
+                    if status == "auto" and normalized is not None:
+                        past_dates.append(normalized)
+                    else:
+                        statuses[field_key] = "needs_check"
+            else:
+                fields[field_key] = self._vision.read_field_crop(crop, field_key)
+
+        values = {}
+        for name, (raw, status) in fields.items():
+            if name in ("approval_date", "acquisition_date"):
+                normalized = _normalized_day(raw)
+                if normalized is not None:
+                    raw = normalized
+                elif status == "auto":
+                    status = "needs_check"
+            values[name] = raw.strip()
+            statuses[name] = status
+        return values, statuses, past_dates
+
+    def _ingest_new(
+        self, bundle: PageCropBundle, key: str, serial: str, serial_status: ValueStatus,
+    ) -> IngestPageResult:
+        values, statuses, past_dates = self._read_new_fields(bundle, key)
+        statuses[key] = serial_status
+        warnings = list(bundle.warnings)
+        if serial_status != "auto":
+            warnings.append("SERIAL_NEEDS_CHECK")
+        if statuses.get("past_dates") == "needs_check":
+            warnings.append("PAST_DATES_NEEDS_CHECK")
+        standard = _CATALOG_FIELDS | {key, "serial_no", "acquisition_date"}
+        extra = {name: value for name, value in values.items() if name not in standard}
+        record = DeviceRecord(
+            serial_no=serial, model_code=values.get("model_code", ""),
+            device_name=values.get("device_name", ""), maker=values.get("maker", ""),
+            approval_no=values.get("approval_no", ""), approval_date=values.get("approval_date", ""),
+            acquisition_date=values.get("acquisition_date", ""), extra_fields=extra or None,
+            first_exam_date=min(past_dates, default=None), last_exam_date=max(past_dates, default=None),
+        )
+        candidates = self._repo.match_approval_catalog(
+            record.approval_no, record.approval_date, record.model_code, record.maker,
+        )
+        if len(candidates) == 1:
+            record = _apply_catalog(record, candidates[0])
+            statuses.update(dict.fromkeys(_CATALOG_FIELDS, "auto"))
+        elif candidates:
+            warnings.append("MULTIPLE_CATALOG_CANDIDATES")
+        elif self._repo.get_catalog_version() is not None:
+            warnings.append("CATALOG_UNMATCHED")
+
+        approval_day = _normalized_day(record.approval_date)
+        acquisition_day = _normalized_day(record.acquisition_date)
+        if acquisition_day and (
+            (approval_day and approval_day > acquisition_day)
+            or (record.first_exam_date and acquisition_day > record.first_exam_date)
+        ):
+            warnings.append("DATE_ORDER_MISMATCH")
+        unchecked = any(status in ("needs_check", "failed") for name, status in statuses.items()
+                        if name not in (key, "past_dates"))
+        if unchecked or statuses.get("acquisition_date") != "auto" or not record.model_code:
+            warnings.append("FIELD_NEEDS_CHECK")
+        if not warnings:
+            record = self._repo.register_device(record, past_dates)
+        return IngestPageResult(
+            bundle.page_index, serial, "needs_check" if warnings else "registered_new", record,
+            catalog_candidates=tuple(candidates) if len(candidates) > 1 else (), warnings=tuple(warnings),
+            field_statuses=statuses, field_crops=_field_crops(bundle), past_dates=tuple(past_dates),
+        )
+
+    def confirm_device(
+        self, record: DeviceRecord, past_dates: list[str] | None = None,
+        *, selected_candidate: ApprovalCatalogEntry | None = None,
+    ) -> DeviceRecord:
+        if selected_candidate is not None:
+            record = _apply_catalog(record, selected_candidate)
+        return self._repo.register_device(record, past_dates or [])
+
+    def import_approval_catalog(self, path: str | Path, *, source_version: str = "") -> int:
+        return self._repo.import_approval_catalog(path, source_version=source_version)
+
+    def match_approval_catalog(
+        self, approval_no: str, approval_date: str, model_code: str, maker: str = "",
+    ) -> list[ApprovalCatalogEntry]:
+        return self._repo.match_approval_catalog(approval_no, approval_date, model_code, maker)
+
+    def check_catalog_notice(self, *, timeout_sec: float = 2.0, notice_url: str = "") -> str | None:
+        if self._notice_fetcher is None:
+            return None
+        try:
+            remote = _latest_notice(self._notice_fetcher(notice_url, timeout_sec))
+            if remote is not None:
+                current = self._repo.get_catalog_version()
+                local = _latest_notice(current) if current else None
+                if local is None or remote.family != local.family or remote.version > local.version:
+                    return f"신규 공고 확인 필요: {remote.token} (현재: {current or '미적재'})"
+        except Exception:
+            return None
+        return None
+
+    def search_devices(self, query: str) -> list[DeviceRecord]:
+        return self._repo.search(query)
+
+    def update_serial(self, old_serial: str, new_serial: str) -> None:
+        self._repo.update_serial(old_serial, new_serial)
+
+    def list_model_specs(self) -> list[ModelSpec]:
+        return self._repo.list_model_specs()
+
+    def prepare_session(self, serial_no: str) -> tuple[DeviceRecord | None, ModelSpec]:
+        return self._repo.lookup_for_exam(serial_no)
+
+    def save_model_spec(self, spec: ModelSpec) -> None:
+        self._repo.upsert_model_spec(spec)
+
+    def detect_cells_for_editor(
+        self, source: str | Path, *, page_index: int = 0, preset_path: str | Path | None = None,
+        h_bar_ratio: float | None = None, v_bar_ratio: float | None = None,
+    ) -> dict[str, list[tuple[float, float, float, float]]]:
+        return self._cropper.detect_cells_for_editor(
+            source, page_index=page_index, preset_path=preset_path,
+            h_bar_ratio=h_bar_ratio, v_bar_ratio=v_bar_ratio,
+        )
+
+    def list_presets(self, user_dir: str | Path | None = None) -> list[str]:
+        return self._cropper.list_presets(user_dir)
+
+    def save_preset(self, preset_data: dict, user_dir: str | Path) -> Path:
+        return self._cropper.save_preset(preset_data, user_dir)
+
+    def delete_preset(self, preset_id: str, user_dir: str | Path) -> None:
+        self._cropper.delete_preset(preset_id, user_dir)
+
+    def read_exam_photos(
+        self, photo_paths: Sequence[str | Path], spec: ModelSpec,
+        mask_preset_path: str | Path | None = None,
+    ) -> tuple[MaskedBatch, list[PhotoValue]]:
+        batch = self._masker.mask_photos(photo_paths, mask_preset_path)
+        return batch, self._vision.read_screens(batch.screens, spec)
+
+    def finalize_and_export(
+        self, serial_no: str, exam_date: str, batch: MaskedBatch,
+        confirmed_values: Sequence[tuple[str, ConvertMode] | PhotoValue], out_path: str | Path, *,
+        fmt: Literal["csv", "txt"] = "csv", encoding: Literal["utf-8-sig", "cp949"] = "utf-8-sig",
+        prev_exam_override: str | None = None, edits: Sequence[ValueEdit] = (),
+    ) -> Path:
+        session = (serial_no, exam_date, batch, confirmed_values, prev_exam_override, edits)
+        return self.finalize_batch_and_export([session], out_path, fmt=fmt, encoding=encoding)
+
+    def _prepare_exam(
+        self, exam_date: str, confirmed_values: Sequence[tuple[str, ConvertMode] | PhotoValue],
+    ) -> tuple[str, list[str]]:
+        if not confirmed_values or any(
+            isinstance(item, PhotoValue) and item.status in ("needs_check", "failed")
+            for item in confirmed_values
+        ):
+            raise ControllerError("UNCONFIRMED_VALUES", "모든 측정값을 확인해 주세요.")
+        day = _normalized_day(exam_date)
+        if day is None:
+            raise ControllerError("INVALID_EXAM_DATE", "유효한 검사 날짜를 입력해 주세요.")
+        formatted = []
+        for item in confirmed_values:
+            raw, convert = (item.raw_value, item.convert) if isinstance(item, PhotoValue) else item
+            formatted.append(self._exporter.format_value(raw, convert))
+        return day, formatted
+
+    def finalize_batch_and_export(
+        self, sessions: Sequence[ExamSession], out_path: str | Path, *,
+        fmt: Literal["csv", "txt"] = "csv", encoding: Literal["utf-8-sig", "cp949"] = "utf-8-sig",
+    ) -> Path:
+        rows = []
+        history = []
+        for serial, exam_date, batch, values, prev_exam_override, edits in sessions:
+            day, formatted = self._prepare_exam(exam_date, values)
+            record, _ = self._repo.lookup_for_exam(serial)
+            rows.append(ExportRow(batch.photo_first, serial, record, tuple(formatted), prev_exam_override))
+            if record is not None:
+                history.append((serial, day, batch, formatted, edits))
+
+        saved_path = self._exporter.export(rows, out_path, fmt=fmt, encoding=encoding)
+        for serial, day, batch, formatted, edits in history:
+            if edits:
+                self._repo.record_exam(serial, day, batch.photo_first, formatted, batch.sha256_by_name, edits=edits)
+            else:
+                self._repo.record_exam(serial, day, batch.photo_first, formatted, batch.sha256_by_name)
+        return saved_path
