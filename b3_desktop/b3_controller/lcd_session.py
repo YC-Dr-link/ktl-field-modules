@@ -9,7 +9,7 @@ from threading import RLock
 from typing import Literal
 
 from b3_cropper.contracts import (
-    ChunkReviewItem, DeviceRecord, ExportRow, FieldChunk, MaskedBatch, Stage1Result,
+    B3Error, ChunkReviewItem, DeviceRecord, ExportRow, FieldChunk, MaskedBatch, Stage1Result,
     TemplateFieldSpec, TemplateSpec, TileSheetBundle,
 )
 
@@ -50,6 +50,13 @@ def _check_row_encoding(row: ExportRow, encoding: str) -> None:
 
 
 @dataclass(frozen=True)
+class ExportResult:
+    exam_log_id: int
+    csv_path: Path
+    txt_path: Path
+
+
+@dataclass(frozen=True)
 class _ReadRequest:
     token: int
     indices: tuple[int, ...]
@@ -63,12 +70,16 @@ class LcdExamSession:
         stage2: Stage2CpuProcessor, stage3: Stage3QualityGate,
         compose_sheets: Callable[..., tuple[TileSheetBundle, ...]], render_diag_png: Callable[[bytes], bytes],
         mask_preset_path: str | Path | None = None, session_uuid: str | None = None,
+        resume_without_photos: bool = False,
     ) -> None:
         self.serial_no = serial_no.strip()
         if not self.serial_no:
             raise ControllerError("INVALID_SERIAL", "기기 일련번호를 입력해 주세요.")
         self.session_uuid = str(uuid.uuid4()) if session_uuid is None else session_uuid
-        self.batch: MaskedBatch = masker.mask_photos(photo_paths, mask_preset_path)
+        if resume_without_photos and session_uuid and not photo_paths:
+            self.batch = MaskedBatch("", "", (), {})
+        else:
+            self.batch = masker.mask_photos(photo_paths, mask_preset_path)
         self._bound_device_id = repo.get_device_id(self.serial_no) if hasattr(repo, "get_device_id") else None
         self.device: DeviceRecord | None = repo.lookup_for_exam(self.serial_no)[0]
         self.templates = {t.template_key: t for t in repo.list_serial_templates(self.serial_no)}
@@ -90,7 +101,7 @@ class LcdExamSession:
         self._stage3 = stage3
         self._compose_sheets = compose_sheets
         self._render_diag_png = render_diag_png
-        self._snapshot: tuple[int, ExportRow, DeviceRecord] | None = None
+        self._snapshot: tuple[int, ExportRow] | None = None
 
     def _require_open(self) -> None:
         if self._snapshot is not None:
@@ -302,6 +313,41 @@ class LcdExamSession:
         self._read(request)
         return saved
 
+    def preview_lcd_panel(
+        self, photo_index: int, panel_mode: Literal["mono_lcd", "tft_inner_white"] = "mono_lcd",
+        canon_wh: tuple[int, int] = (640, 320),
+    ) -> bytes:
+        with self._lock:
+            self._check_index(photo_index)
+            reading = self.stage1_by_photo.get(photo_index)
+            if reading is None or reading.lcd_box_ltrb is None:
+                raise ControllerError("MISSING_LCD_BOX", "먼저 사진의 LCD 위치를 확인해 주세요.")
+            panel, _ = self._stage2.extract_lcd_panel(
+                self.batch.screens[photo_index], reading, panel_mode=panel_mode, canon_wh=canon_wh,
+            )
+            return panel
+
+    def delete_template(self, template_key: str) -> bool:
+        with self._lock:
+            self._require_open()
+            assigned = {i: replace(s1, screen_type="", raw_values=(), status="discovery")
+                        for i, s1 in self.stage1_by_photo.items() if s1.screen_type == template_key}
+            previews = {i: self._stage2.extract_lcd_panel(self.batch.screens[i], s1)[0]
+                        for i, s1 in assigned.items() if s1.lcd_box_ltrb is not None}
+            try:
+                self._repo.delete_serial_template(self.serial_no, template_key)
+                deleted = True
+            except B3Error as exc:
+                if exc.code != "TEMPLATE_NOT_FOUND":
+                    raise
+                deleted = False
+            if deleted or template_key in self.templates or assigned:
+                self.templates.pop(template_key, None)
+                self.issue_request_token()
+                self._manual_excluded.difference_update(assigned)
+                self._publish(set(assigned), assigned, previews, {}, {})
+            return deleted
+
     def assign_template_and_reread(self, photo_index: int, template_key: str) -> list[ChunkReviewItem]:
         with self._lock:
             self._require_open()
@@ -339,10 +385,16 @@ class LcdExamSession:
     def confirm_all_auto(self) -> int:
         with self._lock:
             self._require_open()
+            self.templates = {t.template_key: t for t in self._repo.list_serial_templates(self.serial_no)}
+            eligible = {(t.template_key, t.revision, f.field_key)
+                        for t in self.templates.values() for f in t.fields if f.caution_count == 0}
             count = 0
             for item in self.active_items():
-                if item.status == "auto" and item.review_action == "pending":
-                    key = (item.photo_index, item.template_revision, item.field_key)
+                key = (item.photo_index, item.template_revision, item.field_key)
+                if (item.template_key, item.template_revision, item.field_key) not in eligible:
+                    if item.status == "auto" or item.review_action == "auto_confirmed":
+                        self.items[key] = replace(item, status="needs_check", review_action="pending")
+                elif item.status == "auto" and item.review_action == "pending":
                     self.items[key] = replace(item, status="resolved", review_action="auto_confirmed")
                     count += 1
             return count
@@ -425,43 +477,73 @@ class LcdExamSession:
             return (all(item.review_action != "pending" for item in active)
                     and any(item.export_csv and item.review_action != "excluded" for item in active))
 
-    def finalize_exam(
-        self, out_path: str | Path, *, exam_date: str | None = None, fmt: Literal["csv", "txt"] = "csv",
-        encoding: Literal["utf-8-sig", "cp949"] = "utf-8-sig", prev_exam_override: str | None = None,
-    ) -> Path:
-        with self._lock:
-            if not self.can_finalize():
-                raise ControllerError("UNCONFIRMED_VALUES", "미확정 필드가 남아 있어 내보낼 수 없습니다.")
-            day = _normalized_day(exam_date or self.batch.inferred_exam_date)
-            if day is None:
-                raise ControllerError("INVALID_EXAM_DATE", "유효한 검사 날짜를 입력해 주세요.")
-            if self._snapshot is None:
-                active = self.active_items()
-                values = tuple(self._format_field(item, item.final_value) for item in active
-                               if item.export_csv and item.review_action != "excluded")
-                row = ExportRow(self.batch.photo_first, self.serial_no, None, values, prev_exam_override)
-                _check_row_encoding(row, encoding)
-                current_record = self._repo.lookup_for_exam(self.serial_no)[0]
-                try:
-                    _check_row_encoding(replace(row, record=current_record), encoding)
-                except ControllerError:
-                    # A replay exports the stored metadata, even if today's maker cannot be encoded.
-                    if not any(log.session_uuid == self.session_uuid.strip()
-                               for log in self._repo.list_lcd_exam_summaries(self.serial_no)):
-                        raise
-                identity = {} if self._bound_device_id is None else {"expected_device_id": self._bound_device_id}
-                log_id, previous, committed_record = self._repo.finalize_lcd_exam(
-                    session_uuid=self.session_uuid, serial_no=self.serial_no, exam_date=day,
-                    photo_first=self.batch.photo_first, formatted_values=values,
-                    sha256_by_name=self.batch.sha256_by_name, chunks=active, **identity,
-                )
-                csv_record = replace(committed_record, last_exam_date=previous)
-                self._snapshot = log_id, replace(row, record=csv_record), committed_record
-            log_id, row, updated = self._snapshot
-            if prev_exam_override is not None:
-                row = replace(row, prev_exam_override=prev_exam_override)
+    def _commit_review(
+        self, exam_date: str | None, encoding: str, prev_exam_override: str | None, pending_device: DeviceRecord | None,
+    ) -> tuple[int, ExportRow]:
+        if not self.can_finalize():
+            raise ControllerError("UNCONFIRMED_VALUES", "미확정 필드가 남아 있어 내보낼 수 없습니다.")
+        day = _normalized_day(exam_date or self.batch.inferred_exam_date)
+        if day is None:
+            raise ControllerError("INVALID_EXAM_DATE", "유효한 검사 날짜를 입력해 주세요.")
+        active = self.active_items()
+        values = tuple(self._format_field(item, item.final_value) for item in active
+                       if item.export_csv and item.review_action != "excluded")
+        record = pending_device or self._repo.get_by_serial(self.serial_no)
+        row = ExportRow(self.batch.photo_first, self.serial_no, record, values,
+                        prev_exam_override if pending_device is None else None)
+        try:
             _check_row_encoding(row, encoding)
-            saved = self._exporter.export([row], out_path, fmt=fmt, encoding=encoding)
+        except ControllerError:
+            # An already exported UUID can also be replayed against its historical metadata.
+            if not any(log.session_uuid == self.session_uuid.strip()
+                       for log in self._repo.list_lcd_exam_summaries(self.serial_no)):
+                raise
+        log_id, previous, record = self._repo.finalize_lcd_exam(
+            session_uuid=self.session_uuid, serial_no=self.serial_no, exam_date=day,
+            photo_first=self.batch.photo_first, formatted_values=values,
+            sha256_by_name=self.batch.sha256_by_name, chunks=active, expected_device_id=self._bound_device_id,
+            export_last_exam_date_override=prev_exam_override,
+        )
+        return log_id, replace(row, record=replace(record, last_exam_date=previous), prev_exam_override=None)
+
+    def finalize_exam(
+        self, destination: str | Path | None = None, *, output_dir: str | Path | None = None,
+        out_path: str | Path | None = None,
+        exam_date: str | None = None, fmt: Literal["csv", "txt"] = "csv",
+        encoding: Literal["utf-8-sig", "cp949"] = "utf-8-sig", prev_exam_override: str | None = None,
+    ) -> Path | ExportResult:
+        """Write both formats for a directory. Explicit out_path and output_dir disambiguate new paths."""
+        with self._lock:
+            if sum(path is not None for path in (destination, out_path, output_dir)) != 1:
+                raise ValueError("Supply one output path or output directory.")
+            if destination is not None:
+                target = Path(destination)
+                if target.is_dir() or (not target.suffix and not target.exists()):
+                    output_dir = target
+                else:
+                    out_path = target
+            read_pending = getattr(self._repo, "get_pending_lcd_exam_snapshot", None)
+            overrides = {} if prev_exam_override is None else {"export_last_exam_date_override": prev_exam_override}
+            pending = read_pending(self.serial_no, self.session_uuid, **overrides) if read_pending else None
+            if pending is not None and not self.items and not self.in_flight_photos:
+                log_id, device, _, _, values, _ = pending
+                photo_first = self._repo.get_lcd_exam_photo_first(log_id)
+                self._snapshot = log_id, ExportRow(photo_first, device.serial_no, device, tuple(values.values()))
+            elif self._snapshot is None or pending is not None:
+                if pending is not None and self._snapshot is not None and exam_date is None:
+                    exam_date = pending[2]
+                self._snapshot = self._commit_review(
+                    exam_date, encoding, prev_exam_override, pending[1] if pending else None,
+                )
+            log_id, row = self._snapshot
+            _check_row_encoding(row, encoding)
+            if output_dir is not None:
+                directory = Path(output_dir)
+                csv = self._exporter.export([row], directory / f"exam_{log_id}.csv", fmt="csv", encoding=encoding)
+                txt = self._exporter.export([row], directory / f"exam_{log_id}.txt", fmt="txt", encoding=encoding)
+                saved = ExportResult(log_id, csv, txt)
+            else:
+                saved = self._exporter.export([row], out_path, fmt=fmt, encoding=encoding)
             self._repo.mark_exam_exported(log_id)
-            self.device = updated
+            self.device = self._repo.get_by_serial(self.serial_no) or self.device
             return saved

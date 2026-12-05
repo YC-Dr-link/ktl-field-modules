@@ -1,4 +1,4 @@
-from .client import AdapterVisionAI, FakeVisionAI, VisionAIClient, VisionError, validate_safe_image
+from .client import AdapterVisionAI, FakeVisionAI, TransportFn, VisionAIClient, VisionError, validate_safe_image
 from .harness import (
     PRODUCTION_HARNESS_POLICY,
     EvalCaseResult,
@@ -20,6 +20,7 @@ from .lcd_stage3_gate import (
 
 __all__ = [
     "VisionAIClient",
+    "TransportFn",
     "VisionError",
     "FakeVisionAI",
     "AdapterVisionAI",

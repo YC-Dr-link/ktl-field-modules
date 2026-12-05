@@ -1,15 +1,15 @@
 import hashlib
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 from b3_cropper.contracts import (
     ApprovalCatalogEntry, B3Error, ConvertMode, DeviceRecord, ExamSessionReadResult, ExamTarget,
     ExportRow, IngestPageResult, MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, PreAICheckResult,
-    SafeImage, TemplateSpec, TileSheetBundle, ValueEdit, ValueStatus,
+    SafeImage, TemplateSpec, TileSheetBundle, ValueEdit, ValueStatus, _read_preset,
 )
 
 from .protocols import (
@@ -102,6 +102,7 @@ class ExamController:
         compose_sheets: Callable[..., tuple[TileSheetBundle, ...]] | None = None,
         render_diag_png: Callable[[bytes], bytes] | None = None,
         tile_renderer: TileRenderer | None = None,
+        stage2_cpu: Stage2CpuProcessor | None = None, user_preset_dir: str | Path | None = None,
     ) -> None:
         self._cropper = cropper
         self._ocr = ocr
@@ -111,10 +112,13 @@ class ExamController:
         self._exporter = exporter
         self._notice_fetcher = notice_fetcher
         self._stage1 = stage1
-        self._stage2 = stage2
+        if stage2_cpu is not None and stage2 is not None and stage2_cpu is not stage2:
+            raise ValueError("Supply one Stage 2 CPU processor.")
+        self._stage2 = stage2 if stage2_cpu is None else stage2_cpu
+        self._user_preset_dir = user_preset_dir
         self._stage3 = stage3
-        if tile_renderer is None and isinstance(stage2, TileRenderer):
-            tile_renderer = stage2
+        if tile_renderer is None and isinstance(self._stage2, TileRenderer):
+            tile_renderer = self._stage2
         if tile_renderer is not None:
             if compose_sheets is None:
                 compose_sheets = tile_renderer.compose_e1_tile_sheets
@@ -125,6 +129,26 @@ class ExamController:
 
     def list_serial_templates(self, serial_no: str) -> list[TemplateSpec]:
         return cast(LcdDeviceRepository, self._repo).list_serial_templates(serial_no)
+
+    def list_lcd_exam_summaries(self, serial_no: str | None = None) -> list[dict[str, object]]:
+        return [asdict(row) for row in cast(LcdDeviceRepository, self._repo).list_lcd_exam_summaries(serial_no or "")]
+
+    def list_exam_chunks_metadata(self, exam_log_id: int) -> list[dict[str, object]]:
+        return cast(LcdDeviceRepository, self._repo).list_exam_chunks_metadata(exam_log_id)
+
+    def get_chunk_png(self, chunk_reading_id: int) -> bytes | None:
+        try:
+            return cast(LcdDeviceRepository, self._repo).get_chunk_png(chunk_reading_id)
+        except B3Error as exc:
+            if exc.code == "CHUNK_NOT_FOUND":
+                return None
+            raise
+
+    def list_human_corrections(self, serial_no: str | None = None) -> list[dict[str, object]]:
+        return [asdict(row) for row in cast(LcdDeviceRepository, self._repo).list_human_corrections(serial_no or "")]
+
+    def get_catalog_version(self) -> str | None:
+        return self._repo.get_catalog_version()
 
     def save_serial_template(self, serial_no: str, template: TemplateSpec) -> TemplateSpec:
         return cast(LcdDeviceRepository, self._repo).upsert_serial_template(serial_no, template)
@@ -146,6 +170,7 @@ class ExamController:
             session_uuid=session_uuid, repo=cast(LcdDeviceRepository, self._repo), exporter=self._exporter,
             stage1=self._stage1, stage2=self._stage2, stage3=self._stage3,
             compose_sheets=self._compose_sheets, render_diag_png=self._render_diag_png,
+            resume_without_photos=not auto_run,
         )
         if auto_run:
             session.run_pipeline()
@@ -366,10 +391,20 @@ class ExamController:
         )
 
     def list_presets(self, user_dir: str | Path | None = None) -> list[str]:
-        return self._cropper.list_presets(user_dir)
+        return self._cropper.list_presets(self._user_preset_dir if user_dir is None else user_dir)
+
+    def get_preset(self, preset_id: str, *, user_dir: str | Path | None = None) -> dict[str, Any]:
+        if preset_id not in self.list_presets(user_dir):
+            raise B3Error("PRESET_NOT_FOUND", f"Unknown preset: {preset_id}")
+        directory = self._user_preset_dir if user_dir is None else user_dir
+        path = None if preset_id == "ktl_record_default" else Path(directory) / f"{preset_id}.json"
+        return _read_preset("doc_ktl_record.json", path)
 
     def save_preset(self, preset_data: dict, user_dir: str | Path) -> Path:
-        return self._cropper.save_preset(preset_data, user_dir)
+        saved = self._cropper.save_preset(preset_data, user_dir)
+        if self._user_preset_dir is None:
+            self._user_preset_dir = user_dir
+        return saved
 
     def delete_preset(self, preset_id: str, user_dir: str | Path) -> None:
         self._cropper.delete_preset(preset_id, user_dir)

@@ -80,11 +80,12 @@ def _instructions(templates: Sequence[TemplateSpec]) -> tuple[str, dict[str, obj
         properties["screen_type"] = {"type": "string",
                                      "enum": [*(t.template_key for t in templates), "unknown"]}
         field_props = {f.field_key: {"type": "string"} for t in templates for f in t.fields}
-        properties["values"] = {"type": "object", "properties": field_props}
+        properties["values"] = _schema(field_props)
         prompt += (
             '\nChoose a registered screen_type below. Return "unknown" for an unrecognized '
             'screen. Return values mapping each matched field_key to its raw string. Preserve '
-            'the sign and decimal point without unit conversion. Return {} for unknown. '
+            'the sign and decimal point without unit conversion. Include every key in values. '
+            'Use "" for unmatched fields, and "" for every field on an unknown screen. '
             'Read each field only inside its upright_rel_box. Coordinates are '
             '(left, top, right, bottom) in 0..1 inside the detected LCD panel '
             'after rotating text_top_direction upright.'
@@ -151,6 +152,14 @@ class AdapterStage1Extractor:
         templates = tuple(templates)
         if any(t.template_key.strip().casefold() == "unknown" for t in templates):
             raise VisionError("INVALID_TEMPLATE_KEY", "Template key 'unknown' is reserved.")
+        if len({t.template_key for t in templates}) != len(templates):
+            raise VisionError("INVALID_TEMPLATE_KEY", "Duplicate screen template key.")
+        if len(templates) + 1 + len(DIRECTION_TO_ROT_CW) > 1000:
+            raise VisionError("INVALID_TEMPLATE_KEY", "Stage 1 schema exceeds 1000 enum entries.")
+        for template in templates:
+            keys = [f.field_key for f in template.fields]
+            if not keys or any(not k.strip() for k in keys) or len(set(keys)) != len(keys):
+                raise VisionError("INVALID_TEMPLATE", "Each template needs unique, nonempty field keys.")
 
         def extract(index: int) -> Stage1Result:
             image = images[index]

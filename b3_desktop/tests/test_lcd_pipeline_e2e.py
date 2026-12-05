@@ -410,7 +410,10 @@ def test_same_revision_format_change_invalidates_old_reviews(controller, transpo
 
 def test_stage_zero_validation_and_template_wrappers(repo, transport):
     for missing in ("stage1", "stage2", "stage3", "tile_renderer"):
-        controller = make_controller(repo, transport, **{missing: None})
+        components = {missing: None}
+        if missing == "tile_renderer":
+            components["stage2"] = Mock(spec=["extract_lcd_panel", "slice_chunks"])
+        controller = make_controller(repo, transport, **components)
         with pytest.raises(ControllerError) as error:
             controller.open_lcd_session(SERIAL, [])
         assert error.value.code == "MISSING_LCD_COMPONENTS"

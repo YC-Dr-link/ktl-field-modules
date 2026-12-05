@@ -1,3 +1,3 @@
-from .repository import DatabaseError, SQLiteDeviceRepository
+from .repository import DatabaseError, DeviceDBError, SQLiteDeviceRepository
 
-__all__ = ["SQLiteDeviceRepository", "DatabaseError"]
+__all__ = ["SQLiteDeviceRepository", "DatabaseError", "DeviceDBError"]

@@ -3,11 +3,11 @@ from .protocols import (
     Stage1Extractor, Stage2CpuProcessor, Stage3QualityGate, TileRenderer, VisionAIClient,
 )
 from .service import ControllerError, ExamController, ExamSession
-from .lcd_session import LcdExamSession
+from .lcd_session import ExportResult, LcdExamSession
 
 __all__ = [
     "ControllerError", "DocCropper", "LocalOCREngine", "DeviceRepository",
     "PhotoMasker", "VisionAIClient", "Exporter", "ExamController", "ExamSession",
-    "LcdDeviceRepository", "LcdExamSession", "Stage1Extractor", "Stage2CpuProcessor",
+    "LcdDeviceRepository", "LcdExamSession", "ExportResult", "Stage1Extractor", "Stage2CpuProcessor",
     "Stage3QualityGate", "TileRenderer",
 ]

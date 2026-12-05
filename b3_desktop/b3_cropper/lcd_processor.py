@@ -2,12 +2,13 @@
 
 import math
 import struct
+from collections.abc import Sequence
 from numbers import Real
 
 import cv2
 import numpy as np
 
-from .contracts import CropError, FieldChunk, PanelMode, SafeImage, Stage1Result, TemplateSpec
+from .contracts import CropError, FieldChunk, PanelMode, SafeImage, Stage1Result, TemplateSpec, TileSheetBundle
 
 
 MAX_CHUNK_WIDTH = 4096
@@ -181,3 +182,17 @@ class DefaultStage2CpuProcessor:
 
     extract_lcd_panel = staticmethod(extract_lcd_panel)
     slice_chunks = staticmethod(slice_template_chunks)
+
+    @staticmethod
+    def compose_e1_tile_sheets(
+        chunks: Sequence[FieldChunk], *, max_slots_per_sheet: int = 9, cols: int = 3,
+    ) -> tuple[TileSheetBundle, ...]:
+        from .svd_tile import compose_e1_tile_sheets
+
+        return compose_e1_tile_sheets(chunks, max_slots_per_sheet=max_slots_per_sheet, cols=cols)
+
+    @staticmethod
+    def render_color_svd_diag_png(chunk_png_bytes: bytes) -> bytes:
+        from .svd_tile import render_color_svd_diag_png
+
+        return render_color_svd_diag_png(chunk_png_bytes)

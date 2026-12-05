@@ -1,8 +1,8 @@
 THIRD-PARTY OPEN SOURCE SOFTWARE NOTICES
 ========================================
 
-This product includes open-source software and model weights governed by permissive
-and weak-copyleft licenses. Full license texts and copyright notices follow below.
+This product includes open-source software and interfaces with separately provisioned offline
+model weights governed by permissive and weak-copyleft licenses. Full license texts and copyright notices follow below.
 
 1. PaddleOCR PP-OCRv5 Korean Mobile Recognition Model (korean_PP-OCRv5_rec_mobile)
    Copyright (c) PaddlePaddle Authors. All Rights Reserved.

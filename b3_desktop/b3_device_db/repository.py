@@ -3,7 +3,7 @@ import re
 import sqlite3
 import xml.etree.ElementTree as ET
 import zipfile
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -29,6 +29,9 @@ from b3_cropper.contracts import (
 
 class DatabaseError(B3Error):
     """SQLite repository and approval catalog parsing error."""
+
+
+DeviceDBError = DatabaseError
 
 
 _SCHEMA = """
@@ -338,6 +341,23 @@ def _string_map(value):
     return isinstance(value, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in value.items())
 
 
+def _export_previous_date(snapshot, override):
+    stored = snapshot.get("export_last_exam_date_override")
+    if stored is not None:
+        return stored
+    return snapshot.get("prev_last_exam_date") if override is None else override
+
+
+def _named_export_values(chunks, values):
+    exported = [c for c in chunks if c.export_csv and c.review_action != "excluded"]
+    if len(exported) != len(values):
+        return None  # A positional repository caller need not supply one chunk per export column.
+    keys = [c.field_key for c in exported]
+    if len(set(keys)) < len(keys):
+        keys = [f"{c.photo_index}:{c.field_key}" for c in exported]
+    return dict(zip(keys, values))
+
+
 def _finite_box(box):
     return (isinstance(box, (tuple, list)) and len(box) == 4
             and all(type(v) in (int, float) and -float("inf") < v < float("inf") for v in box))
@@ -348,7 +368,7 @@ def _validate_template(serial_no, template):
             and template.panel_mode in ("mono_lcd", "tft_inner_white")
             and type(template.canon_w) is int and template.canon_w >= 2
             and type(template.canon_h) is int and template.canon_h >= 2
-            and type(template.revision) is int and isinstance(template.fields, (tuple, list))
+            and type(template.revision) is int and isinstance(template.fields, (tuple, list)) and template.fields
             and (template.ref_flat_png is None or isinstance(template.ref_flat_png, bytes))):
         raise DatabaseError("INVALID_TEMPLATE", "잘못된 LCD 템플릿")
     if template.template_key.strip().casefold() == "unknown":
@@ -540,6 +560,9 @@ class SQLiteDeviceRepository:
         row = self._device_row(clean_serial)
         return _record(row) if row else None
 
+    def get_by_serial(self, serial_no: str) -> DeviceRecord | None:
+        return self._device_by_serial(serial_no.strip())
+
     def _device_row(self, serial):
         return self._db.execute("SELECT * FROM devices WHERE serial_no=?", (serial,)).fetchone()
 
@@ -655,6 +678,7 @@ class SQLiteDeviceRepository:
     def resolve_exam_target(self, serial_no: str, *, model_code_hint: str = "") -> ExamTarget:
         clean_serial = serial_no.strip()
         record = self._device_by_serial(clean_serial)
+        registered = self.exists(clean_serial)
         hint = model_code_hint.strip()
         category: DeviceCategory = "generic"
         spec = None
@@ -667,7 +691,7 @@ class SQLiteDeviceRepository:
         if spec is None or not spec.has_enum_rules:
             spec = self.find_model_spec(hint)
         if spec is not None and spec.has_enum_rules:
-            return ExamTarget(clean_serial, record, spec, record is not None, "enum_locked",
+            return ExamTarget(clean_serial, record, spec, registered, "enum_locked",
                               spec.allowed_screen_types, spec.category)
 
         model = record.model_code.strip() if record is not None else hint
@@ -679,7 +703,7 @@ class SQLiteDeviceRepository:
         discovery_spec = DEFAULT_GENERIC_SPEC
         if record is not None or model:
             discovery_spec = ModelSpec("GENERIC_DEFAULT", category, (ScreenRule("generic_main", label, "number"),))
-        return ExamTarget(clean_serial, record, discovery_spec, record is not None, "open_discovery", (), category)
+        return ExamTarget(clean_serial, record, discovery_spec, registered, "open_discovery", (), category)
 
     def search(self, query: str) -> list[DeviceRecord]:
         query = query.strip()
@@ -812,10 +836,41 @@ class SQLiteDeviceRepository:
                                  (_json(fields), _now(), row["id"]))
                 return
 
+    def get_pending_lcd_exam_snapshot(
+        self, serial_no: str, session_uuid: str, *, export_last_exam_date_override: str | None = None,
+    ) -> tuple[int, DeviceRecord, str, list[str], dict[str, str], list[str]] | None:
+        row = self._db.execute("""
+            SELECT l.id AS log_id, l.exam_date, l.export_state, l.export_snapshot_json, l.sha256_json,
+                   l.values_json, d.* FROM exam_logs l JOIN devices d ON d.id=l.device_id
+            WHERE l.session_uuid=?
+        """, (session_uuid.strip(),)).fetchone()
+        if row is None:
+            return None
+        if row["serial_no"] != serial_no.strip():
+            raise DatabaseError("SESSION_CONFLICT", "다른 기기에 저장된 검사 세션")
+        if row["export_state"] != "export_pending":
+            return None
+        snap = json.loads(row["export_snapshot_json"] or "{}")
+        device = DeviceRecord(**snap["record"]) if "record" in snap else _record(row)
+        previous = _export_previous_date(snap, export_last_exam_date_override)
+        hashes = json.loads(row["sha256_json"])
+        values = snap.get("final_values")
+        if values is None:
+            values = {str(i): value for i, value in enumerate(json.loads(row["values_json"]))}
+        return (row["log_id"], replace(device, last_exam_date=previous), row["exam_date"],
+                snap.get("photo_names", list(hashes)), values, snap.get("sha256_list", list(hashes.values())))
+
+    def get_lcd_exam_photo_first(self, exam_log_id: int) -> str:
+        row = self._db.execute("SELECT photo_first FROM exam_logs WHERE id=?", (exam_log_id,)).fetchone()
+        if row is None:
+            raise DatabaseError("EXAM_LOG_NOT_FOUND", "검사 기록을 찾을 수 없음")
+        return row["photo_first"]
+
     def finalize_lcd_exam(
         self, *, session_uuid: str, serial_no: str, exam_date: str, photo_first: str,
         formatted_values: Sequence[str], sha256_by_name: dict[str, str], chunks: Sequence[ChunkReviewItem],
         ensure_unregistered: bool = True, expected_device_id: int | None = None,
+        export_last_exam_date_override: str | None = None,
     ) -> tuple[int, str | None, DeviceRecord]:
         day = _date_from_match(_DATE.fullmatch(exam_date.strip())) if isinstance(exam_date, str) else ""
         if not (day and _nonblank(session_uuid) and _nonblank(serial_no) and isinstance(photo_first, str)
@@ -829,6 +884,7 @@ class SQLiteDeviceRepository:
         chunks = tuple(chunks)
         for chunk in chunks:
             _validate_chunk(chunk)
+        final_values = _named_export_values(chunks, values)
         serial = serial_no.strip()
         session = session_uuid.strip()
         with self._db:
@@ -840,26 +896,40 @@ class SQLiteDeviceRepository:
                 if device is None or device["serial_no"] != serial:
                     raise DatabaseError("DEVICE_SERIAL_CHANGED", "세션 중 기기 일련번호가 변경됨")
             existing = self._db.execute(
-                "SELECT id, device_id, export_snapshot_json FROM exam_logs WHERE session_uuid=?", (session,)
+                "SELECT * FROM exam_logs WHERE session_uuid=?", (session,)
             ).fetchone()
             if existing is not None:
                 if device is None or existing["device_id"] != device["id"]:
                     raise DatabaseError("SESSION_CONFLICT", "다른 기기에 저장된 검사 세션")
-                if existing["export_snapshot_json"] is not None:
-                    snap = json.loads(existing["export_snapshot_json"])
-                    if (day, photo_first, values) != (snap["exam_date"], snap["photo_first"], snap["formatted_values"]):
-                        raise DatabaseError("SESSION_CONFLICT", "동일 세션 UUID에 다른 판독 결과 확정 불가")
-                    return existing["id"], snap["prev_last_exam_date"], DeviceRecord(**snap["record"])
-                return existing["id"], None, _record(device)
+                hashes = json.loads(existing["sha256_json"])
+                snap = json.loads(existing["export_snapshot_json"] or "{}")
+                if (day != existing["exam_date"] or photo_first != existing["photo_first"]
+                        or values != json.loads(existing["values_json"]) or hashes != sha256_by_name
+                        or (snap.get("final_values") is not None and snap["final_values"] != final_values)
+                        or list(sha256_by_name.values()) != snap.get("sha256_list", list(hashes.values()))):
+                    raise DatabaseError("SESSION_CONFLICT", "동일 세션 UUID에 다른 판독 결과 확정 불가")
+                previous = _export_previous_date(snap, export_last_exam_date_override)
+                record = DeviceRecord(**snap["record"]) if "record" in snap else _record(device)
+                return existing["id"], previous, record
 
             if device is None:
                 if not ensure_unregistered:
                     raise DatabaseError("DEVICE_NOT_FOUND", "기기를 찾을 수 없음")
                 device = self._ensure_device_row(serial)
             device_id = device["id"]
+            auto_fields = {(c.template_key, c.field_key) for c in chunks if c.review_action == "auto_confirmed"}
+            if auto_fields:
+                for row in self._db.execute("SELECT template_key, fields_json FROM serial_templates WHERE device_id=?",
+                                            (device_id,)):
+                    for field in json.loads(row["fields_json"]):
+                        if (row["template_key"], field["field_key"]) in auto_fields and field.get("caution_count", 0) > 0:
+                            raise DatabaseError("CAUTION_REQUIRES_MANUAL_REVIEW", "주의 필드는 수동 확인이 필요함")
             snapshot_record = _record(device)
             prev_last_exam_date = snapshot_record.last_exam_date
             snapshot = {"prev_last_exam_date": prev_last_exam_date, "exam_date": day,
+                        "export_last_exam_date_override": export_last_exam_date_override,
+                        "photo_names": list(sha256_by_name), "sha256_list": list(sha256_by_name.values()),
+                        "final_values": final_values,
                         "photo_first": photo_first, "formatted_values": values, "record": asdict(snapshot_record)}
             now = _now()
             edits = [asdict(ValueEdit(c.photo_index, c.ai_raw_value, c.final_value, now))
@@ -886,7 +956,8 @@ class SQLiteDeviceRepository:
                     """, (reading_id, c.ai_raw_value, c.final_value, c.gate_verdict, now))
                     self._increment_caution(device_id, c.template_key, c.field_key)
             self._update_exam_dates(device_id, day, now)
-            return exam_log_id, prev_last_exam_date, _record(self._device_row(serial))
+            previous = _export_previous_date(snapshot, None)
+            return exam_log_id, previous, _record(self._device_row(serial))
 
     def mark_exam_exported(self, exam_log_id: int) -> None:
         with self._db:

@@ -99,7 +99,7 @@ def test_migrate_populated_legacy_database(tmp_path):
         with reopened._db:
             reopened._db.execute("UPDATE exam_logs SET session_uuid='synthetic-legacy' WHERE id=42")
         assert finalize(reopened, session_uuid="synthetic-legacy", exam_date="2020-02-02",
-                        photo_first="synthetic-old.png", formatted_values=["9"]) == (
+                        photo_first="synthetic-old.png", formatted_values=["9"], sha256_by_name={}) == (
             42, None, reopened.lookup_for_exam(SERIAL)[0])
 
 
@@ -127,7 +127,7 @@ def test_ensure_device_preserves_registration(repo):
 def test_templates_revision_lifecycle_and_rename(repo):
     first = repo.upsert_serial_template(" " + SERIAL, replace(TEMPLATE, revision=-1, ref_flat_png=PNG))
     assert first == replace(TEMPLATE, revision=1, ref_flat_png=PNG)
-    second = repo.upsert_serial_template(SERIAL, TemplateSpec("synthetic-second", revision=5))
+    second = repo.upsert_serial_template(SERIAL, TemplateSpec("synthetic-second", fields=(FIELD,), revision=5))
     assert second.revision == 5
     assert repo.upsert_serial_template(SERIAL, TEMPLATE) == first
     assert repo.upsert_serial_template(OTHER, TEMPLATE) == TEMPLATE

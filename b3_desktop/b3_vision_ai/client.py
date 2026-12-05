@@ -334,7 +334,7 @@ TransportFn = Callable[[str, bytes, dict[str, object]], dict[str, object]]
 
 
 def _schema(properties: dict[str, object]) -> dict[str, object]:
-    return {"type": "object", "properties": properties, "required": list(properties)}
+    return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
 
 def _text_schema() -> dict[str, object]:
@@ -372,7 +372,8 @@ class AdapterVisionAI(_VisionReader):
                                 for r in rules)
             prompt = (f"화면 종류별 판독 대상은 다음과 같다.\n{targets}\n"
                       '등록된 화면 종류 중 어디에도 해당하지 않으면 screen_type을 반드시 "unknown"으로 답하라.')
-            properties["screen_type"] = {"type": "string", "enum": [*spec.allowed_screen_types, "unknown"]}
+            names = dict.fromkeys(name for name in spec.allowed_screen_types if name != "unknown")
+            properties["screen_type"] = {"type": "string", "enum": [*names, "unknown"]}
         else:
             prompt = (f"전용 화면 규칙(Enum)이 미등록된 기기 화면이다. 대상 힌트: {rules[0].target_label} "
                       f"(분류: {spec.category}). 관찰한 화면 종류를 screen_type에 적어라. "
