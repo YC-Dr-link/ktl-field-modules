@@ -140,6 +140,8 @@ class Stage3QualityGate(Protocol):
 
 @runtime_checkable
 class LcdDeviceRepository(DeviceRepository, Protocol):
+    def get_device_id(self, serial_no: str) -> int | None: ...
+
     def ensure_device(self, serial_no: str, *, default_model_code: str = "UNREGISTERED") -> DeviceRecord: ...
 
     def list_serial_templates(self, serial_no: str) -> list[TemplateSpec]: ...
@@ -153,7 +155,7 @@ class LcdDeviceRepository(DeviceRepository, Protocol):
     def finalize_lcd_exam(
         self, *, session_uuid: str, serial_no: str, exam_date: str, photo_first: str,
         formatted_values: Sequence[str], sha256_by_name: dict[str, str], chunks: Sequence[ChunkReviewItem],
-        ensure_unregistered: bool = True,
+        ensure_unregistered: bool = True, expected_device_id: int | None = None,
     ) -> tuple[int, str | None, DeviceRecord]: ...
 
     def mark_exam_exported(self, exam_log_id: int) -> None: ...

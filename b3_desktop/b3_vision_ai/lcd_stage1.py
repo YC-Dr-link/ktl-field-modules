@@ -9,7 +9,7 @@ from typing import Protocol, runtime_checkable
 
 from b3_cropper.contracts import DIRECTION_TO_ROT_CW, SafeImage, Stage1Result, TemplateSpec
 
-from .client import _ReadCall, _schema, validate_safe_image
+from .client import VisionError, _ReadCall, _schema, validate_safe_image
 from .harness import HarnessPolicy
 
 
@@ -56,6 +56,11 @@ def box1000_to_ltrb(raw_box: object) -> tuple[float, float, float, float]:
     return xmin / 1000.0, ymin / 1000.0, xmax / 1000.0, ymax / 1000.0
 
 
+def _format_coordinate(value: float) -> str:
+    fixed = f"{value:.3f}"
+    return fixed if float(fixed) == value else str(value)
+
+
 def _instructions(templates: Sequence[TemplateSpec]) -> tuple[str, dict[str, object]]:
     directions = list(DIRECTION_TO_ROT_CW)
     properties: dict[str, object] = {
@@ -74,15 +79,21 @@ def _instructions(templates: Sequence[TemplateSpec]) -> tuple[str, dict[str, obj
     if templates:
         properties["screen_type"] = {"type": "string",
                                      "enum": [*(t.template_key for t in templates), "unknown"]}
-        properties["values"] = {"type": "object", "additionalProperties": {"type": "string"}}
+        field_props = {f.field_key: {"type": "string"} for t in templates for f in t.fields}
+        properties["values"] = {"type": "object", "properties": field_props}
         prompt += (
             '\nChoose a registered screen_type below. Return "unknown" for an unrecognized '
             'screen. Return values mapping each matched field_key to its raw string. Preserve '
-            'the sign and decimal point without unit conversion. Return {} for unknown.'
+            'the sign and decimal point without unit conversion. Return {} for unknown. '
+            'Read each field only inside its upright_rel_box. Coordinates are '
+            '(left, top, right, bottom) in 0..1 inside the detected LCD panel '
+            'after rotating text_top_direction upright.'
         )
         for template in templates:
-            fields = ", ".join(f"{f.field_key}: {f.label}" for f in template.fields)
-            prompt += f"\n{template.template_key}: {fields}"
+            prompt += f"\n{template.template_key}:"
+            for field in template.fields:
+                box = ", ".join(_format_coordinate(value) for value in field.rel_box)
+                prompt += f"\n  {field.field_key}: {field.label} upright_rel_box=[{box}]"
     else:
         prompt += "\nGive a concise screen_type identifier for a recognized LCD. Do not read values."
     return prompt, _schema(properties)
@@ -138,6 +149,8 @@ class AdapterStage1Extractor:
                        templates: Sequence[TemplateSpec] = ()) -> list[Stage1Result]:
         images = tuple(validate_safe_image(photo) for photo in photos)
         templates = tuple(templates)
+        if any(t.template_key.strip().casefold() == "unknown" for t in templates):
+            raise VisionError("INVALID_TEMPLATE_KEY", "Template key 'unknown' is reserved.")
 
         def extract(index: int) -> Stage1Result:
             image = images[index]

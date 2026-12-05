@@ -16,7 +16,7 @@ from PIL import Image
 
 from b3_controller import ControllerError, ExamController
 from b3_cropper import photo_masker, svd_tile
-from b3_cropper.contracts import B3Error, DeviceRecord, TemplateFieldSpec, TemplateSpec
+from b3_cropper.contracts import B3Error, DeviceRecord, Stage1Result, TemplateFieldSpec, TemplateSpec
 from b3_cropper.lcd_processor import DefaultStage2CpuProcessor
 from b3_device_db import SQLiteDeviceRepository
 from b3_exporter import CsvTxtExporter
@@ -200,8 +200,9 @@ def test_reassign_unknown_then_replace_revision_while_old_response_is_pending(
         try:
             assert delayed.wait(5)
             token = session.request_token
-            assert 1 not in session.stage1_by_photo and 1 not in session.preview_panel_by_photo
-            assert session.active_items() == untouched
+            assert session.stage1_by_photo == old_readings and 1 in session.preview_panel_by_photo
+            assert session.active_items() == untouched + assigned
+            assert session.in_flight_photos == {1} and not session.can_finalize()
             transport.photos[1] = screen(PAIR, f1="71", f2="81")
             saved = session.save_template_and_reread(replace(PAIR, canon_w=101), photo_indices=[1])
         finally:
@@ -243,9 +244,9 @@ def test_field_review_independence_exclusions_and_failed_photo(controller, repo,
         session.finalize_exam(path)
     assert unresolved.value.code == "UNCONFIRMED_VALUES" and not path.exists()
     for invalid in (" ", "Infinity", "NaN", "words"):
-        with pytest.raises(B3Error) as bad_value:
+        with pytest.raises(ControllerError) as bad_value:
             session.edit_field(0, "f2", invalid)
-        assert bad_value.value.code == "INVALID_VALUE"
+        assert bad_value.value.code == "INVALID_FIELD_VALUE"
         assert session.items[(0, 1, "f2")] == f2
     assert session.edit_field(0, "f2", " 0.869 ").final_value == "0.869"
     for operation in (lambda: session.exclude_photo(1, " "), lambda: session.exclude_field(2, "f2", " ")):
@@ -275,6 +276,7 @@ def test_snapshot_survives_write_failure_and_retry_and_records_correction_once(
     session = controller.open_lcd_session(SERIAL, photos[:1], session_uuid="synthetic-repeat")
     session.confirm_all_auto()
     edited = session.edit_field(0, "f2", "0.869")
+    assert session.approve_field(0, "f2") == edited
     # A regular file cannot be the parent of the output file.
     with pytest.raises(B3Error) as write:
         session.finalize_exam(photos[0] / "blocked.csv", exam_date="2026. 10. 20.")
@@ -419,3 +421,270 @@ def test_stage_zero_validation_and_template_wrappers(repo, transport):
     assert controller.save_serial_template(SERIAL, PANEL) == PANEL
     controller.delete_serial_template(SERIAL, PANEL.template_key)
     assert controller.list_serial_templates(SERIAL) == []
+
+
+def test_reopened_session_exports_original_snapshot_and_rejects_conflict(controller, repo, transport, photos, tmp_path):
+    record = DeviceRecord(SERIAL, "SYNTH", "", "Original", "A-1", "", "")
+    repo.register_device(record, ["2024-03-01"])
+    controller.save_serial_template(SERIAL, PANEL)
+    transport.photos[0] = screen(flow="12", bam_mass="0.010")
+    original = controller.open_lcd_session(SERIAL, photos[:1])
+    original.confirm_all_auto()
+    with pytest.raises(B3Error) as blocked:
+        original.finalize_exam(photos[0] / "blocked.csv")
+    assert blocked.value.code == "WRITE_FAILED"
+    pending, = repo.list_lcd_exam_summaries(SERIAL)
+    assert pending.export_state == "export_pending"
+    repo.register_device(replace(record, maker="Changed😀", approval_no="A-2"), ["2026-11-01"])
+
+    retry = controller.open_lcd_session(SERIAL, photos[:1], session_uuid=original.session_uuid)
+    retry.confirm_all_auto()
+    path = retry.finalize_exam(tmp_path / "replayed.csv", encoding="cp949")
+    with path.open(encoding="cp949", newline="") as stream:
+        assert list(csv.reader(stream)) == [[retry.batch.photo_first, "2024-03-01", "A-1", "Original", SERIAL, "12", "10"]]
+
+    conflict = controller.open_lcd_session(SERIAL, photos[:1], session_uuid=original.session_uuid)
+    conflict.confirm_all_auto()
+    conflict.edit_field(0, "flow", "99")
+    original_bytes = path.read_bytes()
+    with pytest.raises(B3Error) as rejected:
+        conflict.finalize_exam(path)
+    assert rejected.value.code == "SESSION_CONFLICT" and path.read_bytes() == original_bytes
+    assert repo.list_lcd_exam_summaries(SERIAL) == [replace(pending, export_state="exported")]
+    assert len(repo.list_exam_chunks_metadata(pending.exam_log_id)) == 2
+
+
+@pytest.mark.parametrize("column", ["photo_first", "serial_no", "approval_no", "maker", "formatted_values", "override"])
+def test_encoding_error_precedes_first_commit(column, controller, repo, transport, photos, tmp_path, monkeypatch):
+    serial = SERIAL + "😀" if column == "serial_no" else SERIAL
+    record = DeviceRecord(serial, "SYNTH", "", "", "", "", "")
+    repo.register_device(record, ["2024-01-01"])
+    controller.save_serial_template(serial, PANEL)
+    transport.photos[0] = screen(flow="12", bam_mass="0.010")
+    session = controller.open_lcd_session(serial, photos[:1])
+    session.confirm_all_auto()
+    if column in ("maker", "approval_no"):
+        # Metadata can be updated after opening the session.
+        repo.register_device(replace(record, **{column: "😀"}), [])
+    elif column == "photo_first":
+        session.batch = replace(session.batch, photo_first="😀.jpg")
+    elif column == "formatted_values":
+        monkeypatch.setattr(session._exporter, "format_value", lambda value, convert: "😀")
+    commit = Mock(wraps=repo.finalize_lcd_exam)
+    monkeypatch.setattr(repo, "finalize_lcd_exam", commit)
+    options = {"prev_exam_override": "😀"} if column == "override" else {}
+    path = tmp_path / "encoding.csv"
+    with pytest.raises(ControllerError) as invalid:
+        session.finalize_exam(path, encoding="cp949", **options)
+    assert invalid.value.code == "ENCODING_ERROR"
+    commit.assert_not_called()
+    assert not path.exists() and not repo.list_lcd_exam_summaries(serial)
+    assert repo.lookup_for_exam(serial)[0].last_exam_date == "2024-01-01"
+    assert any("😀" in cell for cell in csv_row(session.finalize_exam(path, encoding="utf-8-sig", **options)))
+
+
+@pytest.mark.parametrize("bind_on_save", [False, True])
+def test_serial_rename_cannot_create_orphan(bind_on_save, controller, repo, transport, photos, tmp_path):
+    transport.photos[0] = screen(flow="1", bam_mass="0.002")
+    if not bind_on_save:
+        controller.save_serial_template(SERIAL, PANEL)
+    session = controller.open_lcd_session(SERIAL, photos[:1])
+    if bind_on_save:
+        assert repo.get_device_id(SERIAL) is None
+        session.save_template_and_reread(PANEL)
+    original_id = repo.get_device_id(SERIAL)
+    assert session.confirm_all_auto() == 2
+    repo.update_serial(SERIAL, "RENAMED")
+    with pytest.raises(B3Error) as renamed:
+        session.finalize_exam(tmp_path / "orphan.csv")
+    assert renamed.value.code == "DEVICE_SERIAL_CHANGED"
+    assert repo.get_device_id(SERIAL) is None and repo.get_device_id("RENAMED") == original_id
+    assert repo.list_lcd_exam_summaries() == [] and not (tmp_path / "orphan.csv").exists()
+
+
+def test_routine_save_preserves_discovery_exclusions(controller, transport, photos):
+    transport.photos.update({0: screen(flow="1", bam_mass="2"), 1: dict(screen_type="unknown", text_top_direction="top"),
+                             2: screen(flow="3", bam_mass="4")})
+    session = controller.open_lcd_session(SERIAL, photos)
+    assert session.stage1_by_photo[0].status == "discovery"
+    session.exclude_photo(2, "manual")
+    transport.photos[1] = screen(flow="5", bam_mass="6")
+    session.save_template_and_reread(PANEL)
+    session.save_template_and_reread(PANEL)
+    assert transport.locate.call_count == 5
+    assert session.excluded_photos == {1: "auto_non_lcd_unknown", 2: "manual"}
+    assert {i.photo_index for i in session.active_items()} == {0}
+    session.save_template_and_reread(PANEL, photo_indices=[1])
+    assert session.excluded_photos == {2: "manual"}
+    assert [i.final_value for i in session.active_items()] == ["1", "2", "5", "6"]
+
+
+@pytest.mark.parametrize("failure", ["exception", "unknown", "failed", "mismatch"])
+def test_failed_reassignment_preserves_each_prior_state(failure, controller, transport, photos, monkeypatch):
+    controller.save_serial_template(SERIAL, PANEL)
+    other = controller.save_serial_template(SERIAL, replace(PANEL, template_key="other"))
+    transport.photos.update({0: screen(flow="1", bam_mass="2"), 1: dict(screen_type="unknown", text_top_direction="top"),
+                             2: {}})
+    session = controller.open_lcd_session(SERIAL, photos)
+    session.confirm_all_auto()
+    session.edit_field(0, "flow", "9")
+    prior = (session.items.copy(), session.stage1_by_photo.copy(), session.preview_panel_by_photo.copy(),
+             session.excluded_photos.copy(), session.active_template_by_photo.copy(), session.photo_generation.copy())
+    if failure == "exception":
+        extract = Mock(side_effect=TimeoutError())
+    else:
+        result = Stage1Result(0, PANEL.template_key) if failure == "mismatch" else Stage1Result(0, "", status=failure)
+        extract = Mock(return_value=[result])
+    monkeypatch.setattr(session._stage1, "extract_photos", extract)
+    for index in range(3):
+        with pytest.raises(ControllerError) as failed:
+            session.assign_template_and_reread(index, other.template_key)
+        assert failed.value.code == "REASSIGN_FAILED"
+        assert prior == (session.items, session.stage1_by_photo, session.preview_panel_by_photo,
+                         session.excluded_photos, session.active_template_by_photo, session.photo_generation)
+        assert not session.in_flight_photos and not session.can_finalize()
+    session.exclude_photo(2, "unreadable")
+    assert session.can_finalize()
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_concurrent_batches_only_swap_current_photos(overlap, controller, transport, photos, monkeypatch, tmp_path):
+    controller.save_serial_template(SERIAL, PANEL)
+    transport.photos.update({i: screen(flow=str(i), bam_mass="1") for i in range(3)})
+    session = controller.open_lcd_session(SERIAL, photos)
+    session.confirm_all_auto()
+    for i in range(3):
+        session.edit_field(i, "flow", str(10 + i))
+    old_items = session.items.copy()
+    generations = session.photo_generation.copy()
+    ready, resume = Event(), Event()
+    extract = session._stage1.extract_photos
+
+    def delayed_extract(*args):
+        results = extract(*args)
+        if not ready.is_set():
+            ready.set()
+            assert resume.wait(10)
+        return results
+
+    monkeypatch.setattr(session._stage1, "extract_photos", delayed_extract)
+    second = 1 if overlap else 2
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(session.run_pipeline, [0, 1])
+        try:
+            assert ready.wait(5) and session.in_flight_photos == {0, 1}
+            assert session.items == old_items and session.photo_generation == generations
+            with pytest.raises(ControllerError) as busy:
+                session.finalize_exam(tmp_path / "busy.csv")
+            assert busy.value.code == "UNCONFIRMED_VALUES"
+            transport.photos[second] = screen(flow="99", bam_mass="1")
+            session.run_pipeline([second])
+            session.confirm_all_auto()
+            session.edit_field(second, "flow", "100")
+            assert not session.can_finalize()
+        finally:
+            resume.set()
+        first.result(timeout=5)
+    assert not session.in_flight_photos
+    for i in range(3):
+        item = session.items[i, 1, "flow"]
+        if i == second:
+            assert (item.ai_raw_value, item.final_value, item.review_action) == ("99", "100", "edited")
+        elif i < 2:
+            assert (item.final_value, item.review_action) == (str(i), "pending")
+        else:
+            assert item == old_items[i, 1, "flow"]
+        assert session.photo_generation[i] == generations[i] + int(i < 2 or i == second)
+
+
+def test_all_review_operations_reject_stale_identity(controller, transport, photos):
+    controller.save_serial_template(SERIAL, PANEL)
+    other = controller.save_serial_template(SERIAL, replace(PANEL, template_key="other"))
+    transport.photos[0] = screen(flow="1", bam_mass="2")
+    session = controller.open_lcd_session(SERIAL, photos[:1])
+    first_key, revision, first_gen = session.active_template_by_photo[0]
+    transport.photos[0] = screen(other, flow="3", bam_mass="4")
+    session.assign_template_and_reread(0, other.template_key)
+    next_gen = session.photo_generation[0]
+    session.run_pipeline([0])
+    assert session.active_template_by_photo[0] == (other.template_key, revision, next_gen + 1)
+    assert next_gen == first_gen + 1
+    current = session.items.copy()
+    for action, args in [(session.approve_field, ()), (session.edit_field, ("7",)), (session.exclude_field, ("glare",))]:
+        for stale in [{"expected_template_key": first_key}, {"template_revision": revision + 1},
+                      {"expected_generation": next_gen}]:
+            with pytest.raises(ControllerError) as rejected:
+                action(0, "flow", *args, **stale)
+            assert rejected.value.code == "STALE_REVIEW_ITEM" and session.items == current
+    approved = session.approve_field(0, "flow", expected_generation=next_gen + 1, expected_template_key=other.template_key,
+                                     template_revision=revision)
+    assert approved.final_value == "3" and approved.review_action == "auto_confirmed"
+
+
+@pytest.mark.parametrize("invalid", ["1e999999", "1e-999999", "1__2", "١٢.٥", "9" * 300])
+def test_ascii_decimal_limits_before_exporter(invalid, controller, transport, photos, monkeypatch):
+    controller.save_serial_template(SERIAL, replace(PANEL, fields=(replace(FLOW, format_regex=r".+"),)))
+    transport.photos[0] = screen(flow=invalid)
+    session = controller.open_lcd_session(SERIAL, photos[:1])
+    original = session.items.copy()
+    assert not session.confirm_all_auto()
+    formatter = Mock(wraps=session._exporter.format_value)
+    monkeypatch.setattr(session._exporter, "format_value", formatter)
+    for action, args in [(session.approve_field, ()), (session.edit_field, (invalid,))]:
+        with pytest.raises(ControllerError) as rejected:
+            action(0, "flow", *args)
+        assert rejected.value.code == "INVALID_FIELD_VALUE" and session.items == original
+    formatter.assert_not_called()
+    assert session.edit_field(0, "flow", " 1e2 ").final_value == "1e2"
+
+
+def test_review_checks_active_regex_and_formatter_errors(controller, transport, photos, monkeypatch):
+    controller.save_serial_template(SERIAL, replace(PANEL, fields=(replace(FLOW, format_regex="[0-9]{2}"),)))
+    transport.photos[0] = screen(flow="12")
+    session = controller.open_lcd_session(SERIAL, photos[:1])
+    original = session.items.copy()
+    with pytest.raises(ControllerError) as mismatch:
+        session.edit_field(0, "flow", "123")
+    assert mismatch.value.code == "INVALID_FIELD_VALUE"
+    monkeypatch.setattr(session._exporter, "format_value", Mock(side_effect=ValueError("conversion failed")))
+    for action, args in [(session.approve_field, ()), (session.edit_field, ("13",))]:
+        with pytest.raises(ControllerError) as failed:
+            action(0, "flow", *args)
+        assert failed.value.code == "INVALID_FIELD_VALUE" and session.items == original
+
+
+def test_raising_gate_keeps_chunks_and_preview_for_manual_review(repo, transport, photos):
+    gate = Mock()
+    gate.evaluate_sheets.side_effect = TimeoutError("offline")
+    controller = make_controller(repo, transport, stage3=gate)
+    controller.save_serial_template(SERIAL, PANEL)
+    transport.photos[0] = screen(flow="1", bam_mass="2")
+    session = controller.open_lcd_session(SERIAL, photos[:1])
+    gate.evaluate_sheets.assert_called_once()
+    assert session.stage1_by_photo[0].status == "ok"
+    assert_clean_png(session.preview_panel_by_photo[0])
+    assert len(session.active_items()) == 2 and not session.can_finalize()
+    for item in session.active_items():
+        assert (item.gate_verdict, item.status, item.review_action) == ("unverified", "needs_check", "pending")
+        assert_clean_png(item.chunk_png_bytes)
+        session.approve_field(0, item.field_key)
+    assert session.can_finalize()
+
+
+def test_failed_stage2_keeps_confirmed_readings(controller, transport, photos, monkeypatch):
+    controller.save_serial_template(SERIAL, PANEL)
+    other = controller.save_serial_template(SERIAL, replace(PANEL, template_key="other"))
+    transport.photos[0] = screen(flow="1", bam_mass="2")
+    session = controller.open_lcd_session(SERIAL, photos[:1])
+    session.confirm_all_auto()
+    session.edit_field(0, "flow", "9")
+    original = (session.stage1_by_photo[0], session.preview_panel_by_photo[0], session.active_items(),
+                session.active_template_by_photo[0])
+    transport.photos[0] = screen(other, flow="3", bam_mass="4")
+    monkeypatch.setattr(session._stage2, "slice_chunks", Mock(side_effect=ValueError("unreadable panel")))
+    for operation, args in [(session.assign_template_and_reread, (0, other.template_key)), (session.run_pipeline, ([0],))]:
+        with pytest.raises(ValueError, match="unreadable panel"):
+            operation(*args)
+        assert session.can_finalize() and not session.in_flight_photos
+        assert original == (session.stage1_by_photo[0], session.preview_panel_by_photo[0], session.active_items(),
+                            session.active_template_by_photo[0])

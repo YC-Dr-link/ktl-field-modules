@@ -95,6 +95,14 @@ def test_selective_perspective_warp_preserves_corner_order(mode, bg, panel, sour
         assert tuple(flat[round(y * 99), round(x * 149)]) == color
     assert_clean_png(data)
 
+    template = TemplateSpec("dev", panel_mode=mode, canon_w=75, canon_h=50, fields=(
+        TemplateFieldSpec("left", "Left", (0, 0, .5, 1)),
+    ))
+    chunk, = slice_template_chunks(photo(pixels), STAGE1, template)
+    assert chunk.flat_source == source
+    expected = cv2.resize(flat[:, :75], (66, 88), interpolation=cv2.INTER_AREA)
+    np.testing.assert_array_equal(rgb(chunk.chunk_png_bytes), expected)
+
 
 def test_padded_search_sees_bezel_outside_tight_box():
     pixels = np.zeros((160, 256, 3), np.uint8)
@@ -187,6 +195,54 @@ def test_invalid_field_box_and_empty_template():
     assert error.value.code == "INVALID_FIELD_BOX"
 
 
+@pytest.mark.parametrize(("h", "w"), [(100, 400), (17, 62)])
+def test_fallback_fields_use_rotated_native_tight_roi(h, w):
+    native = band_image((10, 40, 120), (40, 80, 200), h, w)
+    pixels = np.pad(np.rot90(native), ((w, w), (h, h), (0, 0)))
+    stage = replace(STAGE1, rot_cw=90, lcd_box_ltrb=(1 / 3, 1 / 3, 2 / 3, 2 / 3))
+    template = TemplateSpec("dev", panel_mode="tft_inner_white", canon_w=100, canon_h=100,
+                            fields=(TemplateFieldSpec("full", "Full", FULL),
+                                    TemplateFieldSpec("right", "Right", (.5, 0, 1, 1))))
+    chunks = slice_template_chunks(photo(pixels), stage, template)
+    panel = native
+    if h < 88:
+        panel = cv2.resize(native, (2 * w, 2 * h), interpolation=cv2.INTER_CUBIC)
+    for chunk, crop in zip(chunks, (panel, panel[:, panel.shape[1] // 2:]), strict=True):
+        assert chunk.flat_source == "fallback_vlm_rect"
+        width = round(88 * crop.shape[1] / crop.shape[0])
+        interpolation = cv2.INTER_AREA if crop.shape[0] > 88 else cv2.INTER_CUBIC
+        expected = cv2.resize(crop, (width, 88), interpolation=interpolation)
+        np.testing.assert_array_equal(rgb(chunk.chunk_png_bytes), expected)
+
+
+@pytest.mark.parametrize("width", [4096, 4097])
+def test_field_chunk_width_limit(width):
+    image = photo(np.zeros((88, width, 3), np.uint8))
+    template = TemplateSpec("dev", fields=(TemplateFieldSpec("wide", "Wide", FULL),))
+    if width == 4096:
+        chunk, = slice_template_chunks(image, STAGE1, template)
+        assert rgb(chunk.chunk_png_bytes).shape == (88, width, 3)
+    else:
+        with pytest.raises(CropError, match="Field wide aspect ratio produces excessive width 4097px") as error:
+            slice_template_chunks(image, STAGE1, template)
+        assert error.value.code == "OVERSIZED_FIELD_CHUNK"
+
+
+def test_thin_field_rejected_before_resize(monkeypatch):
+    image = photo(np.zeros((88, 1024, 3), np.uint8))
+    template = TemplateSpec("dev", fields=(TemplateFieldSpec("strip", "Strip", (0, 0, 1, .125)),))
+    resize = cv2.resize
+
+    def check_resize(image, size, **kwargs):
+        assert size != (8192, 88), "oversized allocation attempted"
+        return resize(image, size, **kwargs)
+
+    monkeypatch.setattr(cv2, "resize", check_resize)
+    with pytest.raises(CropError, match="Field strip aspect ratio produces excessive width 8192px") as error:
+        slice_template_chunks(image, STAGE1, template)
+    assert error.value.code == "OVERSIZED_FIELD_CHUNK"
+
+
 @pytest.mark.parametrize(("bg", "ink"), [
     ((200, 219, 191), (20, 28, 19)), ((4, 48, 8), (70, 244, 88)),
     ((4, 20, 90), (200, 231, 255)), ((0, 0, 0), (220, 221, 224)),
@@ -269,6 +325,38 @@ def test_custom_columns_and_empty_input():
     assert compose_e1_tile_sheets([]) == ()
     sheet, = compose_e1_tile_sheets(make_chunks(3), cols=2)
     assert [slot for slot, _ in sheet.slot_to_chunk_id] == ["R1C1", "R1C2", "R2C1"]
+
+
+@pytest.mark.parametrize("width", [1500, 4096])
+def test_wide_sheets_fit_pixel_budget_and_preserve_native_patches(width):
+    chunks = make_chunks(4)
+    for i, chunk in enumerate(chunks):
+        patch = band_image((105 + i, 130, 155), (15, 25, 35), width=width)
+        chunks[i] = replace(chunk, chunk_png_bytes=photo(patch).clean_png_bytes)
+    sheets = compose_e1_tile_sheets(chunks, max_slots_per_sheet=3)
+    mapped = []
+    for sheet in sheets:
+        canvas = rgb(sheet.sheet_png_bytes)
+        assert canvas.shape[1] <= 4096
+        assert 1 <= len(sheet.slot_to_chunk_id) <= 3
+        for label, chunk_id in sheet.slot_to_chunk_id:
+            row, col = map(int, label[1:].split("C"))
+            patch = rgb(chunks[len(mapped)].chunk_png_bytes)
+            y = 14 + (row - 1) * 222 + 24
+            x = np.flatnonzero(np.all(canvas[y] == patch[0, 0], axis=1))[0]
+            assert x >= (col - 1) * width
+            np.testing.assert_array_equal(canvas[y:y + 88, x:x + width], patch)
+            mapped.append(chunk_id)
+    assert mapped == [chunk.chunk_id for chunk in chunks]
+
+
+@pytest.mark.parametrize(("height", "width"), [(88, 4097), (176, 4097), (44, 2049)])
+def test_sheet_rejects_excessive_decoded_or_resized_width(height, width):
+    chunk, = make_chunks(1)
+    data = photo(np.zeros((height, width, 3), np.uint8)).clean_png_bytes
+    with pytest.raises(CropError) as error:
+        compose_e1_tile_sheets([replace(chunk, chunk_png_bytes=data)])
+    assert error.value.code == "OVERSIZED_FIELD_CHUNK"
 
 
 @pytest.mark.parametrize(("limit", "cols"), [(0, 3), (19, 3), (9, 0), (2.5, 3), (9, -1)])

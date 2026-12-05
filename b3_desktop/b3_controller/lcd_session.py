@@ -20,6 +20,33 @@ from .service import ControllerError, _normalized_day
 
 _ItemKey = tuple[int, int, str]
 _AUTO_UNKNOWN = "auto_non_lcd_unknown"
+_DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?")
+# Bound both the input and its exponent before fixed-point formatting can expand it.
+_DECIMAL_LIMIT = 256
+
+
+def _bounded_decimal(value: str) -> bool:
+    if len(value) > _DECIMAL_LIMIT:
+        return False
+    match = _DECIMAL.fullmatch(value)
+    return match is not None and abs(int(match[1] or 0)) <= _DECIMAL_LIMIT
+
+
+def _check_row_encoding(row: ExportRow, encoding: str) -> None:
+    if encoding not in ("utf-8-sig", "cp949"):
+        raise ControllerError("ENCODING_ERROR", "지원하지 않는 내보내기 인코딩입니다.")
+    fields = [row.photo_first, row.serial_no, *row.formatted_values]
+    if row.record is not None:
+        fields.extend((row.record.approval_no, row.record.maker))
+    if row.prev_exam_override is not None:
+        fields.append(row.prev_exam_override)
+    elif row.record is not None and row.record.last_exam_date is not None:
+        fields.append(row.record.last_exam_date)
+    try:
+        for field in fields:
+            field.encode(encoding)
+    except UnicodeEncodeError as exc:
+        raise ControllerError("ENCODING_ERROR", f"{encoding}으로 내보낼 수 없는 문자가 있습니다.") from exc
 
 
 @dataclass(frozen=True)
@@ -42,9 +69,14 @@ class LcdExamSession:
             raise ControllerError("INVALID_SERIAL", "기기 일련번호를 입력해 주세요.")
         self.session_uuid = str(uuid.uuid4()) if session_uuid is None else session_uuid
         self.batch: MaskedBatch = masker.mask_photos(photo_paths, mask_preset_path)
+        self._bound_device_id = repo.get_device_id(self.serial_no) if hasattr(repo, "get_device_id") else None
         self.device: DeviceRecord | None = repo.lookup_for_exam(self.serial_no)[0]
         self.templates = {t.template_key: t for t in repo.list_serial_templates(self.serial_no)}
         self.request_token = 0
+        self._latest_dispatched_token: dict[int, int] = {}
+        self._in_flight: dict[int, _ReadRequest] = {}
+        self.photo_generation: dict[int, int] = {}
+        self.active_template_by_photo: dict[int, tuple[str, int, int]] = {}
         self.stage1_by_photo: dict[int, Stage1Result] = {}
         self.preview_panel_by_photo: dict[int, bytes] = {}
         self.excluded_photos: dict[int, str] = {}
@@ -68,7 +100,13 @@ class LcdExamSession:
         with self._lock:
             self._require_open()
             self.request_token += 1
+            self._latest_dispatched_token.clear()
             return self.request_token
+
+    @property
+    def in_flight_photos(self) -> set[int]:
+        with self._lock:
+            return {i for request in self._in_flight.values() for i in request.indices}
 
     def _check_index(self, index: int) -> None:
         if type(index) is not int or not 0 <= index < len(self.batch.screens):
@@ -78,7 +116,8 @@ class LcdExamSession:
         targets = range(len(self.batch.screens)) if indices is None else indices
         for index in targets:
             self._check_index(index)
-        return tuple(i for i in dict.fromkeys(targets) if i not in self._manual_excluded)
+        excluded = self.excluded_photos if indices is None else self._manual_excluded
+        return tuple(i for i in dict.fromkeys(targets) if i not in excluded)
 
     def _drop_items(self, indices: set[int]) -> None:
         for key in list(self.items):
@@ -88,39 +127,94 @@ class LcdExamSession:
     def _invalidate(self, indices: set[int]) -> None:
         self._drop_items(indices)
         for index in indices:
+            self.active_template_by_photo.pop(index, None)
             self.stage1_by_photo.pop(index, None)
             self.preview_panel_by_photo.pop(index, None)
             if index not in self._manual_excluded:
                 self.excluded_photos.pop(index, None)
 
     def _begin_read(self, indices: tuple[int, ...], templates: dict[str, TemplateSpec]) -> _ReadRequest:
-        token = self.issue_request_token()
-        self._invalidate(set(indices))
-        return _ReadRequest(token, indices, templates.copy())
+        self._require_open()
+        self.request_token += 1
+        self._latest_dispatched_token.update(dict.fromkeys(indices, self.request_token))
+        request = _ReadRequest(self.request_token, indices, templates.copy())
+        self._in_flight[request.token] = request
+        return request
 
     def commit_pipeline_output(
         self, token: int, *, stage1_by_photo: Mapping[int, Stage1Result],
         preview_panel_by_photo: Mapping[int, bytes], excluded_photos: Mapping[int, str],
         items: Mapping[_ItemKey, ChunkReviewItem],
     ) -> None:
-        """Publish one complete response only while its request is still current."""
+        """Atomically replace the photos for which this response is still current."""
         with self._lock:
-            if token != self.request_token:
-                raise ControllerError("STALE_REQUEST_TOKEN", "이전 판독 요청의 결과입니다.")
+            request = self._in_flight.get(token)
+            if request is None:
+                if token != self.request_token:
+                    raise ControllerError("STALE_REQUEST_TOKEN", "이전 판독 요청의 결과입니다.")
+                indices = set(stage1_by_photo) | set(preview_panel_by_photo) | set(excluded_photos)
+                indices.update(key[0] for key in items)
+            else:
+                indices = {i for i in request.indices if self._latest_dispatched_token.get(i) == token}
+                # A template save can also supersede a candidate before its first publication.
+                for i, reading in stage1_by_photo.items():
+                    if request.templates.get(reading.screen_type) != self.templates.get(reading.screen_type):
+                        indices.discard(i)
+                if request.indices and not indices:
+                    raise ControllerError("STALE_REQUEST_TOKEN", "이전 판독 요청의 결과입니다.")
             self._require_open()
-            self.stage1_by_photo.update(stage1_by_photo)
-            self.preview_panel_by_photo.update(preview_panel_by_photo)
-            self.excluded_photos.update(excluded_photos)
-            self.items.update(items)
+            self._publish(indices - self._manual_excluded, stage1_by_photo, preview_panel_by_photo,
+                          excluded_photos, items)
+
+    def _publish(
+        self, indices: set[int], readings: Mapping[int, Stage1Result], previews: Mapping[int, bytes],
+        exclusions: Mapping[int, str], items: Mapping[_ItemKey, ChunkReviewItem],
+    ) -> None:
+        self._invalidate(indices)
+        for index in indices:
+            generation = self.photo_generation.get(index, 0) + 1
+            self.photo_generation[index] = generation
+            if index in readings:
+                reading = readings[index]
+                self.stage1_by_photo[index] = reading
+                if reading.status == "ok" and reading.screen_type in self.templates and index not in exclusions:
+                    template = self.templates[reading.screen_type]
+                    self.active_template_by_photo[index] = (template.template_key, template.revision, generation)
+            if index in previews:
+                self.preview_panel_by_photo[index] = previews[index]
+            if index in exclusions:
+                self.excluded_photos[index] = exclusions[index]
+        self.items.update((key, item) for key, item in items.items() if key[0] in indices)
 
     def run_pipeline(self, photo_indices: Sequence[int] | None = None) -> None:
         with self._lock:
             request = self._begin_read(self._indices(photo_indices), self.templates)
         self._read(request)
 
-    def _read(self, request: _ReadRequest) -> None:
+    def _read(self, request: _ReadRequest, *, assigned_key: str | None = None) -> None:
+        try:
+            readings, previews, exclusions, items = self._stage_read(request, assigned_key)
+            self.commit_pipeline_output(request.token, stage1_by_photo=readings, preview_panel_by_photo=previews,
+                                        excluded_photos=exclusions, items=items)
+        finally:
+            with self._lock:
+                del self._in_flight[request.token]
+
+    def _stage_read(self, request: _ReadRequest, assigned_key: str | None) -> tuple[
+        dict[int, Stage1Result], dict[int, bytes], dict[int, str], dict[_ItemKey, ChunkReviewItem],
+    ]:
         photos = [self.batch.screens[i] for i in request.indices]
-        results = self._stage1.extract_photos(photos, list(request.templates.values())) if photos else []
+        try:
+            results = self._stage1.extract_photos(photos, list(request.templates.values())) if photos else []
+        except Exception as exc:
+            if assigned_key is None:
+                raise
+            raise ControllerError("REASSIGN_FAILED", "선택한 템플릿으로 판독하지 못했습니다.") from exc
+        if assigned_key is not None and (
+            len(results) != 1 or results[0].photo_index != 0 or results[0].status != "ok"
+            or results[0].screen_type != assigned_key
+        ):
+            raise ControllerError("REASSIGN_FAILED", "사진이 선택한 템플릿과 일치하지 않습니다.")
         readings = {}
         previews = {}
         exclusions = {}
@@ -144,10 +238,7 @@ class LcdExamSession:
                 values = s1.values_dict()
                 for chunk in self._stage2.slice_chunks(photo, s1, template):
                     pending.append((chunk, fields[chunk.field_key], values.get(chunk.field_key, "").strip()))
-        self.commit_pipeline_output(
-            request.token, stage1_by_photo=readings, preview_panel_by_photo=previews,
-            excluded_photos=exclusions, items=self._review_chunks(pending),
-        )
+        return readings, previews, exclusions, self._review_chunks(pending)
 
     def _review_chunks(
         self, pending: Sequence[tuple[FieldChunk, TemplateFieldSpec, str]],
@@ -155,7 +246,8 @@ class LcdExamSession:
         items = {}
         valid_chunks = []
         for chunk, field, raw in pending:
-            valid = bool(raw and re.fullmatch(field.format_regex, raw))
+            valid = bool(raw and (not field.export_csv or _bounded_decimal(raw))
+                         and re.fullmatch(field.format_regex, raw))
             key = (chunk.photo_index, chunk.template_revision, chunk.field_key)
             items[key] = ChunkReviewItem(
                 photo_index=chunk.photo_index, template_key=chunk.template_key,
@@ -169,7 +261,10 @@ class LcdExamSession:
                 valid_chunks.append((chunk, key, field.caution_count))
         if valid_chunks:
             sheets = self._compose_sheets([chunk for chunk, _, _ in valid_chunks], max_slots_per_sheet=9)
-            verdicts = self._stage3.evaluate_sheets(sheets)
+            try:
+                verdicts = self._stage3.evaluate_sheets(sheets)
+            except Exception:
+                return items  # Keep previews and chunks available for manual review.
             for chunk, key, caution in valid_chunks:
                 verdict = verdicts.get(chunk.chunk_id)
                 if verdict is not None:
@@ -185,10 +280,15 @@ class LcdExamSession:
             self._require_open()
             indices = self._indices(photo_indices)
             previous = self.templates.get(template.template_key)
+            if self._bound_device_id is not None and self._repo.get_device_id(self.serial_no) != self._bound_device_id:
+                raise ControllerError("DEVICE_SERIAL_CHANGED", "세션 중 기기 일련번호가 변경되었습니다.")
             saved = self._repo.upsert_serial_template(self.serial_no, template)
             self.templates[saved.template_key] = saved
+            if self._bound_device_id is None and hasattr(self._repo, "get_device_id"):
+                self._bound_device_id = self._repo.get_device_id(self.serial_no)
             self.device = self._repo.lookup_for_exam(self.serial_no)[0]
-            matched = {i for i, s1 in self.stage1_by_photo.items() if s1.screen_type == saved.template_key}
+            matched = {i for i, s1 in self.stage1_by_photo.items()
+                       if i not in self.excluded_photos and s1.screen_type == saved.template_key}
             if photo_indices is None:
                 # Keep reviews of other successfully matched screens intact.
                 indices = tuple(i for i in indices if i in matched or i not in self.stage1_by_photo
@@ -196,6 +296,8 @@ class LcdExamSession:
             if previous != saved:
                 # Regex, conversion and caution edits can retain the same geometry revision.
                 self._invalidate(matched - set(indices))
+                for index in matched:
+                    self.active_template_by_photo.pop(index, None)
             request = self._begin_read(indices, self.templates)
         self._read(request)
         return saved
@@ -209,7 +311,7 @@ class LcdExamSession:
             if photo_index in self._manual_excluded:
                 raise ControllerError("PHOTO_EXCLUDED", "수동으로 제외한 사진입니다.")
             request = self._begin_read((photo_index,), {template_key: self.templates[template_key]})
-        self._read(request)
+        self._read(request, assigned_key=template_key)
         return [item for item in self.active_items() if item.photo_index == photo_index]
 
     def exclude_photo(self, photo_index: int, reason: str) -> None:
@@ -217,7 +319,10 @@ class LcdExamSession:
             self._check_index(photo_index)
             if not reason.strip():
                 raise ControllerError("MISSING_EXCLUDE_REASON", "제외 사유를 입력해 주세요.")
-            self.issue_request_token()
+            self._require_open()
+            self.request_token += 1
+            self._latest_dispatched_token[photo_index] = self.request_token
+            self.active_template_by_photo.pop(photo_index, None)
             self._drop_items({photo_index})
             self._manual_excluded.add(photo_index)
             self.excluded_photos[photo_index] = reason.strip()
@@ -225,9 +330,9 @@ class LcdExamSession:
     def active_items(self) -> list[ChunkReviewItem]:
         with self._lock:
             return sorted(
-                (item for item in self.items.values() if item.photo_index not in self.excluded_photos
-                 and item.template_key in self.templates
-                 and item.template_revision == self.templates[item.template_key].revision),
+                (item for item in self.items.values()
+                 if item.photo_index in self.active_template_by_photo
+                 and self.active_template_by_photo[item.photo_index][:2] == (item.template_key, item.template_revision)),
                 key=lambda item: (item.photo_index, item.export_order, item.field_key),
             )
 
@@ -242,45 +347,65 @@ class LcdExamSession:
                     count += 1
             return count
 
-    def _field(self, index: int, revision: int | None, field_key: str) -> tuple[_ItemKey, ChunkReviewItem]:
+    def _field(
+        self, index: int, field_key: str, revision: int | None, template_key: str | None, generation: int | None,
+    ) -> tuple[_ItemKey, ChunkReviewItem]:
         self._require_open()
         self._check_index(index)
-        reading = self.stage1_by_photo.get(index)
-        template = self.templates.get(reading.screen_type) if reading is not None else None
-        if template is not None and index not in self.excluded_photos:
-            key = (index, template.revision, field_key)
-            if key in self.items and revision in (None, template.revision):
+        active = self.active_template_by_photo.get(index)
+        for position, expected in enumerate((template_key, revision, generation)):
+            if expected is not None and (active is None or expected != active[position]):
+                raise ControllerError("STALE_REVIEW_ITEM", "이전 판독 결과의 필드입니다.")
+        if active is not None:
+            key = (index, active[1], field_key)
+            if key in self.items and self.items[key].template_key == active[0]:
                 return key, self.items[key]
         raise ControllerError("FIELD_NOT_FOUND", "현재 템플릿의 판독 필드를 찾을 수 없습니다.")
 
+    def _format_field(self, item: ChunkReviewItem, value: str) -> str:
+        if not _bounded_decimal(value):
+            raise ControllerError("INVALID_FIELD_VALUE", "내보낼 수 있는 숫자를 입력해 주세요.")
+        try:
+            return self._exporter.format_value(value, item.convert)
+        except Exception as exc:
+            raise ControllerError("INVALID_FIELD_VALUE", "판독값을 변환할 수 없습니다.") from exc
+
     def approve_field(
         self, photo_index: int, field_key: str, *, template_revision: int | None = None,
+        expected_template_key: str | None = None, expected_generation: int | None = None,
     ) -> ChunkReviewItem:
         with self._lock:
-            key, item = self._field(photo_index, template_revision, field_key)
+            key, item = self._field(photo_index, field_key, template_revision, expected_template_key, expected_generation)
+            if item.export_csv:
+                self._format_field(item, item.final_value)
+            if item.review_action in ("edited", "auto_confirmed", "force_approved"):
+                return item
             self.items[key] = replace(item, status="resolved", exclude_reason="",
                                       review_action="auto_confirmed" if item.status == "auto" else "force_approved")
             return self.items[key]
 
     def edit_field(
         self, photo_index: int, field_key: str, new_value: str, *, template_revision: int | None = None,
+        expected_template_key: str | None = None, expected_generation: int | None = None,
     ) -> ChunkReviewItem:
         with self._lock:
-            key, item = self._field(photo_index, template_revision, field_key)
+            key, item = self._field(photo_index, field_key, template_revision, expected_template_key, expected_generation)
             value = new_value.strip()
-            if not value:
-                raise ControllerError("INVALID_VALUE", "수정할 값을 입력해 주세요.")
             if item.export_csv:
-                self._exporter.format_value(value, item.convert)
+                self._format_field(item, value)
+            field = next(f for f in self.templates[item.template_key].fields if f.field_key == field_key)
+            if not value or not re.fullmatch(field.format_regex, value):
+                raise ControllerError("INVALID_FIELD_VALUE", "필드 형식에 맞는 값을 입력해 주세요.")
             self.items[key] = replace(item, final_value=value, status="resolved", review_action="edited",
                                       exclude_reason="")
             return self.items[key]
 
     def exclude_field(
         self, photo_index: int, field_key: str, reason: str, *, template_revision: int | None = None,
+        expected_template_key: str | None = None, expected_generation: int | None = None,
     ) -> ChunkReviewItem:
         with self._lock:
-            key, item = self._field(photo_index, template_revision, field_key)
+            key, item = self._field(photo_index, field_key, template_revision, expected_template_key, expected_generation)
             if not reason.strip():
                 raise ControllerError("MISSING_EXCLUDE_REASON", "제외 사유를 입력해 주세요.")
             self.items[key] = replace(item, status="resolved", review_action="excluded", exclude_reason=reason.strip())
@@ -288,6 +413,8 @@ class LcdExamSession:
 
     def can_finalize(self) -> bool:
         with self._lock:
+            if self.in_flight_photos:
+                return False
             active = self.active_items()
             covered = {item.photo_index for item in active}
             for i in range(len(self.batch.screens)):
@@ -310,20 +437,30 @@ class LcdExamSession:
                 raise ControllerError("INVALID_EXAM_DATE", "유효한 검사 날짜를 입력해 주세요.")
             if self._snapshot is None:
                 active = self.active_items()
-                values = [self._exporter.format_value(item.final_value, item.convert) for item in active
-                          if item.export_csv and item.review_action != "excluded"]
-                log_id, previous, updated = self._repo.finalize_lcd_exam(
+                values = tuple(self._format_field(item, item.final_value) for item in active
+                               if item.export_csv and item.review_action != "excluded")
+                row = ExportRow(self.batch.photo_first, self.serial_no, None, values, prev_exam_override)
+                _check_row_encoding(row, encoding)
+                current_record = self._repo.lookup_for_exam(self.serial_no)[0]
+                try:
+                    _check_row_encoding(replace(row, record=current_record), encoding)
+                except ControllerError:
+                    # A replay exports the stored metadata, even if today's maker cannot be encoded.
+                    if not any(log.session_uuid == self.session_uuid.strip()
+                               for log in self._repo.list_lcd_exam_summaries(self.serial_no)):
+                        raise
+                identity = {} if self._bound_device_id is None else {"expected_device_id": self._bound_device_id}
+                log_id, previous, committed_record = self._repo.finalize_lcd_exam(
                     session_uuid=self.session_uuid, serial_no=self.serial_no, exam_date=day,
                     photo_first=self.batch.photo_first, formatted_values=values,
-                    sha256_by_name=self.batch.sha256_by_name, chunks=active,
+                    sha256_by_name=self.batch.sha256_by_name, chunks=active, **identity,
                 )
-                row = ExportRow(self.batch.photo_first, self.serial_no, replace(updated, last_exam_date=previous),
-                                tuple(values), prev_exam_override)
-                # The repository returns the previous date only on the first commit.
-                self._snapshot = log_id, row, updated
+                csv_record = replace(committed_record, last_exam_date=previous)
+                self._snapshot = log_id, replace(row, record=csv_record), committed_record
             log_id, row, updated = self._snapshot
             if prev_exam_override is not None:
                 row = replace(row, prev_exam_override=prev_exam_override)
+            _check_row_encoding(row, encoding)
             saved = self._exporter.export([row], out_path, fmt=fmt, encoding=encoding)
             self._repo.mark_exam_exported(log_id)
             self.device = updated

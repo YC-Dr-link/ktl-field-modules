@@ -1,4 +1,7 @@
 import ast
+import hashlib
+import struct
+import zlib
 from dataclasses import fields, replace
 from io import BytesIO
 from pathlib import Path
@@ -16,6 +19,7 @@ from b3_vision_ai import (
     HarnessPolicy, Stage1Config, Stage1Extractor, Stage1TransportRequest, Stage3Config,
     Stage3QualityGate, Stage3TransportRequest, VisionError, box1000_to_ltrb,
 )
+from b3_vision_ai import lcd_stage3_gate
 
 
 def photo(n):
@@ -128,6 +132,39 @@ def test_registered_request_and_raw_field_order(templates):
         assert term in request.prompt
 
 
+def test_registered_prompt_binds_identical_labels_to_upright_boxes():
+    left = (0.1, 0.2, 0.4, 0.5)
+    right = (0.6, 0.2, 0.9, 0.5)
+    prompts = []
+
+    def send(request):
+        prompts.append(request.prompt)
+        return screen("panel", values={})
+
+    adapter = AdapterStage1Extractor(send)
+    for first, second in ((left, right), (right, left)):
+        template = TemplateSpec("panel", fields=(TemplateFieldSpec("a", "Value", first),
+                                                 TemplateFieldSpec("b", "Value", second)))
+        adapter.extract_photos([photo(1)], [template])
+    left_text = "upright_rel_box=[0.100, 0.200, 0.400, 0.500]"
+    right_text = "upright_rel_box=[0.600, 0.200, 0.900, 0.500]"
+    assert prompts[0] != prompts[1]
+    for prompt, a, b in ((prompts[0], left_text, right_text), (prompts[1], right_text, left_text)):
+        assert f"a: Value {a}" in prompt and f"b: Value {b}" in prompt
+        assert "(left, top, right, bottom) in 0..1 inside the detected LCD panel" in prompt
+        assert "after rotating text_top_direction upright" in prompt
+
+
+@pytest.mark.parametrize("key", ["unknown", "  UnKnOwN\t"])
+def test_stage1_rejects_reserved_key_before_transport(key, templates):
+    calls = []
+    adapter = AdapterStage1Extractor(calls.append)
+    with pytest.raises(VisionError, match="Template key 'unknown' is reserved") as exc:
+        adapter.extract_photos([photo(1)], (*templates, TemplateSpec(key)))
+    assert exc.value.code == "INVALID_TEMPLATE_KEY"
+    assert calls == []
+
+
 @pytest.mark.parametrize("registered", [True, False])
 @pytest.mark.parametrize("box,expected", [(None, None), ([100, 200, 500, 800], (.2, .1, .8, .5))])
 def test_non_lcd_unknown_has_no_values(registered, box, expected, templates):
@@ -207,7 +244,7 @@ def test_stage1_deadline_retries_and_isolates_one_photo():
 def test_both_stages_validate_the_entire_batch_before_any_transport():
     calls = []
     image = photo(1)
-    bundle = sheet(1, "A")
+    bundle = sheet(1, "R1C1")
     for action, batch in [
         (AdapterStage1Extractor(calls.append).extract_photos, [image, replace(image, source_sha256="bad")]),
         (AdapterStage3QualityGate(calls.append).evaluate_sheets, [bundle, replace(bundle, sheet_png_bytes=b"bad")]),
@@ -233,12 +270,12 @@ def test_blind_request_and_presets(preset, model, effort):
     assert config == (SOL_MEDIUM_STAGE3_CONFIG if preset == "sol_medium" else GEMINI_FLASH_LOW_STAGE3_CONFIG)
     assert (config.model, config.reasoning_effort, config.thinking_level, config.image_detail,
             config.temperature, config.max_output_tokens) == (model, effort, "low", "high", 0.0, 2000)
-    bundle = sheet(1, "A", "B")
+    bundle = sheet(1, "R1C1", "R1C2")
     requests = []
 
     def send(request):
         requests.append(request)
-        return {"items": [item("B"), item("A")]}
+        return {"items": [item("R1C2"), item("R1C1")]}
 
     gate = AdapterStage3QualityGate(send, config=None if preset == "sol_medium" else config)
     assert isinstance(gate, Stage3QualityGate)
@@ -247,29 +284,29 @@ def test_blind_request_and_presets(preset, model, effort):
     assert isinstance(request, Stage3TransportRequest) and request.config == config
     assert {f.name for f in fields(request)} == {"prompt", "json_schema", "sheet_png_bytes", "config"}
     assert request.sheet_png_bytes is bundle.sheet_png_bytes
-    for term in ("Do NOT read, decode, or transcribe", "A, B", "TOP: original 88px color patch",
+    for term in ("Do NOT read, decode, or transcribe", "R1C1, R1C2", "TOP: original 88px color patch",
                  "Color-SVD 4-Band", "white <0.18", "orange 0.18..0.58", "violet 0.58..0.78",
                  "dark navy >=0.78", "1:1", "main central numeric/symbol row", "clipped edge", "dot-matrix"):
         assert term in request.prompt
     assert "local_" not in request.prompt and "local_" not in str(request.json_schema)
     props = request.json_schema["properties"]["items"]["items"]["properties"]
     assert props == {
-        "slot": {"type": "string", "enum": ["A", "B"]},
+        "slot": {"type": "string", "enum": ["R1C1", "R1C2"]},
         "decision": {"type": "string", "enum": ["PASS", "FAIL"]},
         "defect_type": {"type": "string", "enum": ["none", "ghost_or_faded", "blur_smear", "glare_or_cutoff"]},
     }
 
 
 @pytest.mark.parametrize("bad", [
-    *[item("A", d) for d in ("false", "true", False, True, "pass", None)],
-    *[item("A", defect=d) for d in ("other", "false", False, True, None)],
-    {"slot": "A", "decision": "PASS"}, {"slot": "A", "defect_type": "none"},
+    *[item("R1C1", d) for d in ("false", "true", False, True, "pass", None)],
+    *[item("R1C1", defect=d) for d in ("other", "false", False, True, None)],
+    {"slot": "R1C1", "decision": "PASS"}, {"slot": "R1C1", "defect_type": "none"},
 ])
 def test_stage3_invalid_literal_fails_only_its_slot(bad):
-    bundle = sheet(1, "A", "B")
-    result = AdapterStage3QualityGate(lambda _: {"items": [bad, item("B")]}).evaluate_sheets([bundle])
-    assert result == {"local_chunk_1_A": GateVerdict("local_chunk_1_A", "FAIL", "ghost_or_faded", "unverified"),
-                      "local_chunk_1_B": GateVerdict("local_chunk_1_B", "PASS", "none", "pass")}
+    bundle = sheet(1, "R1C1", "R1C2")
+    result = AdapterStage3QualityGate(lambda _: {"items": [bad, item("R1C2")]}).evaluate_sheets([bundle])
+    assert result == {"local_chunk_1_R1C1": GateVerdict("local_chunk_1_R1C1", "FAIL", "ghost_or_faded", "unverified"),
+                      "local_chunk_1_R1C2": GateVerdict("local_chunk_1_R1C2", "PASS", "none", "pass")}
 
 
 @pytest.mark.parametrize("decision,defect,expected_defect", [
@@ -277,24 +314,24 @@ def test_stage3_invalid_literal_fails_only_its_slot(bad):
     ("FAIL", "none", "ghost_or_faded"),
 ])
 def test_stage3_defect_codes(decision, defect, expected_defect):
-    bundle = sheet(1, "A")
-    response = {"items": [item("A", decision, defect)]}
+    bundle = sheet(1, "R1C1")
+    response = {"items": [item("R1C1", decision, defect)]}
     result = AdapterStage3QualityGate(lambda _: response).evaluate_sheets([bundle])
-    assert result["local_chunk_1_A"] == GateVerdict("local_chunk_1_A", "FAIL", expected_defect, f"fail_{expected_defect}")
+    assert result["local_chunk_1_R1C1"] == GateVerdict("local_chunk_1_R1C1", "FAIL", expected_defect, f"fail_{expected_defect}")
 
 
 def test_stage3_duplicate_missing_and_inactive_slots():
-    bundle = sheet(2, "A", "B", "C")
-    response = {"items": [item("A"), item("X"), item("C"), item("A", "FAIL", "blur_smear"),
-                          item("A"), item(["B"]), {"decision": "PASS"}, None]}
+    bundle = sheet(2, "R1C1", "R1C2", "R1C3")
+    response = {"items": [item("R1C1"), item("X"), item("R1C3"), item("R1C1", "FAIL", "blur_smear"),
+                          item("R1C1"), item(["R1C2"]), {"decision": "PASS"}, None]}
     result = AdapterStage3QualityGate(lambda _: response).evaluate_sheets([bundle])
-    assert result == {c: GateVerdict(c, "PASS", "none", "pass") if slot == "C" else
+    assert result == {c: GateVerdict(c, "PASS", "none", "pass") if slot == "R1C3" else
                       GateVerdict(c, "FAIL", "ghost_or_faded", "unverified") for slot, c in bundle.slot_to_chunk_id}
 
 
 @pytest.mark.parametrize("failure", ["deadline", "exception", "invalid_items"])
 def test_bad_sheet_fails_closed_and_other_sheet_survives(failure):
-    bad, good = sheet(1, "A", "B"), sheet(2, "A")
+    bad, good = sheet(1, "R1C1", "R1C2"), sheet(2, "R1C1")
     release = Event()
     finished = Event()
     bad_calls = []
@@ -309,7 +346,7 @@ def test_bad_sheet_fails_closed_and_other_sheet_survives(failure):
                 raise ConnectionError()
             else:
                 return {"items": {}}
-        return {"items": [item(slot) for slot in ("A", "B")]}
+        return {"items": [item(slot) for slot in ("R1C1", "R1C2")]}
 
     gate = AdapterStage3QualityGate(send, policy=HarnessPolicy(max_workers=2, max_retries=1, timeout_sec=.1))
     try:
@@ -317,23 +354,75 @@ def test_bad_sheet_fails_closed_and_other_sheet_survives(failure):
         assert len(bad_calls) == 2
         assert not finished.is_set()
         assert result == {
-            "local_chunk_1_A": GateVerdict("local_chunk_1_A", "FAIL", "ghost_or_faded", "unverified"),
-            "local_chunk_1_B": GateVerdict("local_chunk_1_B", "FAIL", "ghost_or_faded", "unverified"),
-            "local_chunk_2_A": GateVerdict("local_chunk_2_A", "PASS", "none", "pass"),
+            "local_chunk_1_R1C1": GateVerdict("local_chunk_1_R1C1", "FAIL", "ghost_or_faded", "unverified"),
+            "local_chunk_1_R1C2": GateVerdict("local_chunk_1_R1C2", "FAIL", "ghost_or_faded", "unverified"),
+            "local_chunk_2_R1C1": GateVerdict("local_chunk_2_R1C1", "PASS", "none", "pass"),
         }
     finally:
         release.set()
 
 
-def test_ambiguous_local_slot_cannot_verify_either_chunk():
-    bundle = replace(sheet(1), slot_to_chunk_id=(("A", "first"), ("A", "second"), ("B", "third")))
-    gate = AdapterStage3QualityGate(lambda _: {"items": [item("A"), item("B")]})
-    result = gate.evaluate_sheets([bundle])
-    assert result == {
-        "first": GateVerdict("first", "FAIL", "ghost_or_faded", "unverified"),
-        "second": GateVerdict("second", "FAIL", "ghost_or_faded", "unverified"),
-        "third": GateVerdict("third", "PASS", "none", "pass"),
-    }
+@pytest.mark.parametrize("slots", [
+    ("device=BAM; OCR=12.3",), ("R0C1",), ("R1C19",), ("R19C1",), ("R01C1",),
+    ("R1C1\n",), (None,), ("R1C1", "R1C1"),
+])
+def test_invalid_or_duplicate_slot_rejects_batch_before_transport(slots):
+    calls = []
+    with pytest.raises(VisionError) as exc:
+        AdapterStage3QualityGate(calls.append).evaluate_sheets([sheet(1, "R18C18"), sheet(2, *slots)])
+    assert exc.value.code == "INVALID_SLOT_LABEL"
+    assert calls == []
+
+
+@pytest.mark.parametrize("kind,payload", [
+    (b"tEXt", b"Comment\0device=BAM; OCR=12.3"),
+    (b"zTXt", b"Comment\0\0" + zlib.compress(b"OCR=12.3")),
+    (b"iTXt", b"Comment\0\0\0\0\0device=BAM"),
+    (b"pHYs", struct.pack(">IIB", 72, 72, 1)),
+    (b"PLTE", b"\0\0\0"),
+])
+def test_stage3_rejects_extra_png_chunks_before_transport(kind, payload):
+    good = sheet(1, "R1C1")
+    data = good.sheet_png_bytes
+    chunk = struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+    bad = replace(good, sheet_png_bytes=data[:33] + chunk + data[33:])
+    calls = []
+    with pytest.raises(VisionError, match="Stage 3 sheet PNG must not contain ancillary metadata chunks") as exc:
+        AdapterStage3QualityGate(calls.append).evaluate_sheets([good, bad])
+    assert exc.value.code == "UNSAFE_IMAGE_INPUT"
+    assert calls == []
+
+
+def test_stage3_uses_digest_of_original_png_bytes():
+    for n in (1, 2):
+        bundle = sheet(n, "R1C1")
+        image = lcd_stage3_gate._validated_image(bundle)
+        assert image.source_sha256 == hashlib.sha256(bundle.sheet_png_bytes).hexdigest()
+    for length in (0, 55, 56, 63, 64, 119, 120, 255):
+        data = bytes(range(length))
+        assert lcd_stage3_gate._sheet_sha256(data) == hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize("across_sheets", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_duplicate_chunks_fail_closed_in_any_order(across_sheets, reverse):
+    pairs = [("R1C1", "repeated"), ("R18C18", "repeated"), ("R1C2", "unique")]
+    if across_sheets:
+        sheets = [replace(sheet(1), slot_to_chunk_id=tuple(pairs[:1])),
+                  replace(sheet(2), slot_to_chunk_id=tuple(pairs[1:]))]
+        if reverse:
+            sheets.reverse()
+    else:
+        if reverse:
+            pairs.reverse()
+        sheets = [replace(sheet(1), slot_to_chunk_id=tuple(pairs))]
+    response = {"items": [item("R1C1", "FAIL", "blur_smear"), item("R18C18"), item("R1C2")]}
+    for gate in (AdapterStage3QualityGate(lambda _: response, policy=HarnessPolicy(max_workers=2)),
+                 FakeStage3QualityGate()):
+        assert gate.evaluate_sheets(sheets) == {
+            "repeated": GateVerdict("repeated", "FAIL", "ghost_or_faded", "unverified"),
+            "unique": GateVerdict("unique", "PASS", "none", "pass"),
+        }
 
 
 def test_offline_fakes_and_empty_batches():
@@ -346,14 +435,14 @@ def test_offline_fakes_and_empty_batches():
         Stage1Result(1, "synthetic_panel", "right", 270, (.2, .1, .8, .5), (), "discovery"),
         Stage1Result(2, "", status="failed", error_reason="TimeoutError"), Stage1Result(3, "unknown", status="unknown"),
     ]
-    bundle = sheet(1, "A", "B")
-    verdict = GateVerdict("local_chunk_1_A", "FAIL", "blur_smear", "fail_blur_smear")
+    bundle = sheet(1, "R1C1", "R1C2")
+    verdict = GateVerdict("local_chunk_1_R1C1", "FAIL", "blur_smear", "fail_blur_smear")
     gate = FakeStage3QualityGate({verdict.chunk_id: verdict}, errors_by_sheet={"local_sheet_2": RuntimeError("test")})
     assert isinstance(gate, Stage3QualityGate)
     assert gate.evaluate_sheets([bundle]) == {verdict.chunk_id: verdict,
-                                              "local_chunk_1_B": GateVerdict("local_chunk_1_B", "PASS", "none", "pass")}
+                                              "local_chunk_1_R1C2": GateVerdict("local_chunk_1_R1C2", "PASS", "none", "pass")}
     with pytest.raises(RuntimeError, match="test"):
-        gate.evaluate_sheets([sheet(2, "A")])
+        gate.evaluate_sheets([sheet(2, "R1C1")])
     calls = []
     assert AdapterStage1Extractor(calls.append).extract_photos([]) == []
     assert AdapterStage3QualityGate(calls.append).evaluate_sheets([sheet(1)]) == {}

@@ -10,6 +10,9 @@ import numpy as np
 from .contracts import CropError, FieldChunk, PanelMode, SafeImage, Stage1Result, TemplateSpec
 
 
+MAX_CHUNK_WIDTH = 4096
+
+
 def _clean_png(bgr: np.ndarray) -> bytes:
     ok, encoded = cv2.imencode(".png", bgr)
     if not ok:
@@ -96,11 +99,10 @@ def _inner_quad(mask):
     return np.roll(clockwise, -np.argmin(clockwise.sum(axis=1)), axis=0)
 
 
-def extract_lcd_panel(
-    photo: SafeImage, stage1: Stage1Result, *, panel_mode: PanelMode = "mono_lcd",
-    canon_wh: tuple[int, int] | None = None,
-) -> tuple[bytes, str]:
-    """Flatten a clear inner quad, falling back to the rotated tight Stage 1 box."""
+def _rectify_panel(
+    photo: SafeImage, stage1: Stage1Result, panel_mode: PanelMode, canon_wh: tuple[int, int] | None,
+) -> tuple[np.ndarray, str]:
+    """Warp a detected quad, or return the rotated tight ROI at native resolution."""
     box = stage1.lcd_box_ltrb
     if not _valid_box(box) or stage1.rot_cw not in (0, 90, 180, 270):
         raise CropError("INVALID_STAGE1_GEOMETRY", "Expected a normalized LCD box and quarter turn.")
@@ -128,18 +130,29 @@ def extract_lcd_panel(
                 dst = np.float32([(0, 0), (x, 0), (x, y), (0, y)])
                 transform = cv2.getPerspectiveTransform(corners, dst)
                 flat = cv2.warpPerspective(padded, transform, target_wh, flags=cv2.INTER_CUBIC)
-                return _clean_png(flat), f"quad_{name}"
-    flat = tight.copy() if canon_wh is None else cv2.resize(tight, target_wh, interpolation=cv2.INTER_CUBIC)
-    return _clean_png(flat), "fallback_vlm_rect"
+                return flat, f"quad_{name}"
+    return tight, "fallback_vlm_rect"
+
+
+def extract_lcd_panel(
+    photo: SafeImage, stage1: Stage1Result, *, panel_mode: PanelMode = "mono_lcd",
+    canon_wh: tuple[int, int] | None = None,
+) -> tuple[bytes, str]:
+    """Flatten a clear inner quad, falling back to the rotated tight Stage 1 box."""
+    panel, source = _rectify_panel(photo, stage1, panel_mode, canon_wh)
+    if canon_wh is not None and source.startswith("fallback_"):
+        panel = cv2.resize(panel, (canon_wh[0] * 2, canon_wh[1] * 2), interpolation=cv2.INTER_CUBIC)
+    return _clean_png(panel), source
 
 
 def slice_template_chunks(
     photo: SafeImage, stage1: Stage1Result, template: TemplateSpec,
 ) -> tuple[FieldChunk, ...]:
-    panel_png, flat_source = extract_lcd_panel(
-        photo, stage1, panel_mode=template.panel_mode, canon_wh=(template.canon_w, template.canon_h),
+    panel, flat_source = _rectify_panel(
+        photo, stage1, template.panel_mode, (template.canon_w, template.canon_h),
     )
-    panel = _decode(panel_png)
+    if flat_source.startswith("fallback_") and min(panel.shape[:2]) < 88:
+        panel = cv2.resize(panel, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
     chunks = []
     for field in template.fields:
         if not _valid_box(field.rel_box):
@@ -147,6 +160,9 @@ def slice_template_chunks(
         crop = _roi(panel, field.rel_box)
         h, w = crop.shape[:2]
         target_w = max(2, round(w * (88.0 / h)))
+        if target_w > MAX_CHUNK_WIDTH:
+            raise CropError("OVERSIZED_FIELD_CHUNK",
+                            f"Field {field.field_key} aspect ratio produces excessive width {target_w}px")
         if (w, h) != (target_w, 88):
             interpolation = cv2.INTER_AREA if h > 88 else cv2.INTER_CUBIC
             crop = cv2.resize(crop, (target_w, 88), interpolation=interpolation)

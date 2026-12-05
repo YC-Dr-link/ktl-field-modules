@@ -69,6 +69,9 @@ def test_migrate_populated_legacy_database(tmp_path):
         db.close()
 
     with SQLiteDeviceRepository(path) as migrated:
+        assert migrated.exists(SERIAL)
+        assert migrated.get_device_id(SERIAL) == 7
+        assert migrated._db.execute("SELECT export_snapshot_json FROM exam_logs WHERE id=42").fetchone()[0] is None
         assert migrated.list_lcd_exam_summaries() == [
             LcdExamSummaryRow(42, None, SERIAL, "2020-02-02", "synthetic-old.png", "exported", ("9",))]
         assert migrated._db.execute("SELECT edits_json FROM exam_logs WHERE id=42").fetchone()[0] == "[]"
@@ -79,6 +82,8 @@ def test_migrate_populated_legacy_database(tmp_path):
         migrated.ensure_device(OTHER)
 
     with SQLiteDeviceRepository(path) as reopened:
+        assert reopened.exists(SERIAL) and not reopened.exists(OTHER)
+        assert reopened.get_device_id(OTHER) is not None
         rows = reopened.list_lcd_exam_summaries()
         assert len(rows) == 4
         assert sum(row.session_uuid is None and row.export_state == "exported" for row in rows) == 3
@@ -90,6 +95,12 @@ def test_migrate_populated_legacy_database(tmp_path):
             """, (OTHER, exam_id))
         assert reopened.list_human_corrections(SERIAL) == reopened.list_human_corrections()
         assert len(reopened.list_human_corrections(SERIAL)) == 1
+        # LCD sessions from before the snapshot migration can still be replayed.
+        with reopened._db:
+            reopened._db.execute("UPDATE exam_logs SET session_uuid='synthetic-legacy' WHERE id=42")
+        assert finalize(reopened, session_uuid="synthetic-legacy", exam_date="2020-02-02",
+                        photo_first="synthetic-old.png", formatted_values=["9"]) == (
+            42, None, reopened.lookup_for_exam(SERIAL)[0])
 
 
 def test_ensure_device_preserves_registration(repo):
@@ -97,9 +108,17 @@ def test_ensure_device_preserves_registration(repo):
         repo.ensure_device(" ")
     assert error.value.code == "INVALID_RECORD"
     stub = DeviceRecord(SERIAL, "UNREGISTERED", "", "", "", "", "")
+    assert repo.get_device_id(SERIAL) is None
     assert repo.ensure_device(" " + SERIAL, default_model_code=" ") == stub
+    stub_id = repo.get_device_id(" " + SERIAL)
+    assert isinstance(stub_id, int)
+    assert not repo.exists(SERIAL)
+    assert repo.lookup_for_exam(SERIAL)[0] == stub
+    assert repo.search(SERIAL) == [stub]
     assert repo.ensure_device(OTHER, default_model_code=" SYNTH-M ").model_code == "SYNTH-M"
     registered = repo.register_device(replace(stub, maker="합성제작소", extra_fields={"synthetic": "ok"}), ["2022-04-03"])
+    assert repo.exists(" " + SERIAL)
+    assert repo.get_device_id(SERIAL) == stub_id
     before = tuple(repo._db.execute("SELECT * FROM devices WHERE serial_no=?", (SERIAL,)).fetchone())
     assert repo.ensure_device(SERIAL, default_model_code="SYNTH-OTHER") == registered
     assert tuple(repo._db.execute("SELECT * FROM devices WHERE serial_no=?", (SERIAL,)).fetchone()) == before
@@ -154,7 +173,26 @@ def test_invalid_template_does_not_create_device(repo, template):
     with pytest.raises(DatabaseError) as error:
         repo.upsert_serial_template(SERIAL, template)
     assert error.value.code == "INVALID_TEMPLATE"
-    assert not repo.exists(SERIAL)
+    assert repo.get_device_id(SERIAL) is None
+
+
+@pytest.mark.parametrize("key", ["unknown", "  UnKnOwN  "])
+def test_reserved_template_key(repo, key):
+    with pytest.raises(DatabaseError) as error:
+        repo.upsert_serial_template(SERIAL, replace(TEMPLATE, template_key=key))
+    assert error.value.code == "INVALID_TEMPLATE"
+    assert "예약된 양식 키(unknown)는 사용할 수 없음" in str(error.value)
+    assert repo.get_device_id(SERIAL) is None
+
+
+def test_stale_template_edit_keeps_caution_counts_by_field_key(repo):
+    other_field = replace(FIELD, field_key="synthetic-other", caution_count=2)
+    cached = repo.upsert_serial_template(SERIAL, replace(TEMPLATE, fields=(FIELD, other_field)))
+    finalize(repo)
+    fields = (replace(other_field, caution_count=5), replace(FIELD, label="합성 변경"))
+    updated = repo.upsert_serial_template(SERIAL, replace(cached, fields=fields))
+    assert updated == replace(cached, fields=(fields[0], replace(fields[1], caution_count=1)))
+    assert repo.list_serial_templates(SERIAL) == [updated]
 
 
 def test_template_blank_serial(repo):
@@ -170,15 +208,18 @@ def test_finalize_audit_retry_export_and_metadata(tmp_path):
         repo.upsert_serial_template(SERIAL, replace(TEMPLATE, fields=fields))
         repo.upsert_serial_template(OTHER, TEMPLATE)
         repo.record_exam(SERIAL, "2023-01-04", "synthetic-old.png", [], {})
+        snapshot = repo.register_device(replace(repo.lookup_for_exam(SERIAL)[0], maker="합성 제작사",
+                                                extra_fields={"합성": "원본"}), [])
         chunks = (CHUNK, replace(CHUNK, photo_index=1, final_value=CHUNK.ai_raw_value),
                   replace(CHUNK, photo_index=2, review_action="force_approved"),
                   replace(CHUNK, photo_index=3, review_action="excluded", exclude_reason="synthetic glare"),
                   replace(CHUNK, photo_index=4, review_action="auto_confirmed", gate_verdict="pass"))
         exam_id, previous, saved = finalize(repo, chunks=chunks, serial_no=" " + SERIAL, session_uuid=" synthetic-session ")
         assert (previous, saved.first_exam_date, saved.last_exam_date) == ("2023-01-04", "2023-01-04", "2024-02-29")
+        repo.register_device(replace(saved, maker="변경 제작사", extra_fields={}), [])
 
     with SQLiteDeviceRepository(path) as repo:
-        assert finalize(repo) == (exam_id, None, saved)
+        assert finalize(repo) == (exam_id, previous, snapshot)
         with pytest.raises(DatabaseError) as error:
             finalize(repo, serial_no=OTHER)
         assert error.value.code == "SESSION_CONFLICT"
@@ -224,7 +265,7 @@ def test_finalize_audit_retry_export_and_metadata(tmp_path):
         repo.mark_exam_exported(exam_id)
         _, previous, current = finalize(repo, session_uuid="synthetic-earlier", exam_date="2020-01-01", chunks=())
         assert (previous, current.first_exam_date, current.last_exam_date) == ("2024-02-29", "2020-01-01", "2024-02-29")
-        assert finalize(repo) == (exam_id, None, current)
+        assert finalize(repo) == (exam_id, snapshot.last_exam_date, snapshot)
         assert repo.list_lcd_exam_summaries()[0] == replace(summary, export_state="exported")
 
 
@@ -241,19 +282,21 @@ def test_invalid_chunk_blocks_entire_exam(repo, changes, code):
         finalize(repo, chunks=(CHUNK, replace(CHUNK, photo_index=1, **changes)))
     assert error.value.code == code
     assert repo.list_lcd_exam_summaries() == repo.list_human_corrections() == []
-    assert not repo.exists(SERIAL)
+    assert repo.get_device_id(SERIAL) is None
 
 
 @pytest.mark.parametrize("changes", [
     {"exam_date": "2023-02-29"}, {"exam_date": "45678"}, {"exam_date": "2020-04"}, {"exam_date": "x2020-04-01"},
     {"session_uuid": " "}, {"serial_no": ""}, {"formatted_values": "3"}, {"formatted_values": [3]},
+    *[{"formatted_values": ["3", bad]} for bad in ("", " \t", "3\n", "3\r4", "\r\n4", False)],
     {"sha256_by_name": {"synthetic.png": 3}},
 ])
 def test_invalid_exam_header(repo, changes):
     with pytest.raises(DatabaseError) as error:
         finalize(repo, **changes)
     assert error.value.code == "INVALID_RECORD"
-    assert not repo.exists(SERIAL)
+    assert repo.get_device_id(SERIAL) is None
+    assert repo.list_lcd_exam_summaries() == []
 
 
 def test_late_constraint_failure_rolls_back_and_allows_retry(repo):
@@ -263,7 +306,8 @@ def test_late_constraint_failure_rolls_back_and_allows_retry(repo):
             repo.upsert_serial_template(SERIAL, TEMPLATE)
         with pytest.raises(sqlite3.IntegrityError, match="UNIQUE"):
             finalize(repo, chunks=(CHUNK, CHUNK))
-        assert repo.exists(SERIAL) == existing
+        assert (repo.get_device_id(SERIAL) is not None) == existing
+        assert not repo.exists(SERIAL)
         assert repo.list_lcd_exam_summaries() == repo.list_human_corrections() == []
         assert repo._db.execute("SELECT count(*) FROM exam_chunk_readings").fetchone()[0] == 0
     assert repo.list_serial_templates(SERIAL) == [TEMPLATE]
@@ -287,5 +331,83 @@ def test_missing_ids_and_optional_stub(repo):
     assert device.model_code == "UNREGISTERED"
     assert previous is None
     repo.update_serial(SERIAL, OTHER)
-    assert finalize(repo, serial_no=OTHER, ensure_unregistered=False) == (exam_id, None, replace(device, serial_no=OTHER))
+    assert finalize(repo, serial_no=OTHER, ensure_unregistered=False) == (
+        exam_id, None, replace(device, first_exam_date=None, last_exam_date=None))
     assert len(repo.list_human_corrections(OTHER)) == 1
+
+
+@pytest.mark.parametrize("change", [
+    {"formatted_values": ["4"]}, {"exam_date": "2024-03-01"}, {"photo_first": "synthetic-other.png"},
+])
+def test_session_replay_rejects_changed_export_inputs(repo, change):
+    exam_id, _, _ = finalize(repo)
+    with pytest.raises(DatabaseError) as error:
+        finalize(repo, **change)
+    assert error.value.code == "SESSION_CONFLICT"
+    assert "동일 세션 UUID에 다른 판독 결과 확정 불가" in str(error.value)
+    summary, = repo.list_lcd_exam_summaries()
+    assert summary == LcdExamSummaryRow(exam_id, "synthetic-session", SERIAL, "2024-02-29",
+                                        "synthetic.png", "export_pending", ("3",))
+    assert len(repo.list_human_corrections()) == 1
+
+
+def test_bound_device_id_survives_rename_and_serial_reuse(repo):
+    stub = repo.ensure_device(SERIAL)
+    device_id = repo.get_device_id(SERIAL)
+    exam_id, _, _ = finalize(repo, serial_no=" " + SERIAL, expected_device_id=device_id)
+    repo.update_serial(SERIAL, OTHER)
+    for session in ("synthetic-session", "synthetic-new"):
+        with pytest.raises(DatabaseError) as error:
+            finalize(repo, expected_device_id=device_id, session_uuid=session)
+        assert error.value.code == "DEVICE_SERIAL_CHANGED"
+        assert "세션 중 기기 일련번호가 변경됨" in str(error.value)
+        assert repo.get_device_id(SERIAL) is None
+    with pytest.raises(DatabaseError) as error:
+        finalize(repo, expected_device_id=-1)
+    assert error.value.code == "DEVICE_SERIAL_CHANGED"
+    assert repo.get_device_id(SERIAL) is None
+    repo.ensure_device(SERIAL)
+    with pytest.raises(DatabaseError) as error:
+        finalize(repo, expected_device_id=device_id, session_uuid="synthetic-new")
+    assert error.value.code == "DEVICE_SERIAL_CHANGED"
+    with pytest.raises(DatabaseError) as error:
+        finalize(repo, expected_device_id=repo.get_device_id(SERIAL))
+    assert error.value.code == "SESSION_CONFLICT"
+    assert finalize(repo, serial_no=OTHER, expected_device_id=device_id) == (exam_id, None, stub)
+    assert len(repo.list_lcd_exam_summaries()) == 1
+
+
+@pytest.mark.parametrize("date_column", ["approval_date", "first_approval_date"])
+def test_duplicate_approval_number_conflicts_with_exact_model_and_date(repo, date_column):
+    day = "2012-06-30"
+    records = [
+        ("SYN-A", "2011-01-01", None, "SYN-1", "합성업체"),
+        ("SYN-A", "2011-02-01", None, "SYN-2", "별도업체"),
+        ("SYN-B", day if date_column == "approval_date" else "2014-01-01",
+         day if date_column == "first_approval_date" else None, "SYN-3", "제작소"),
+        ("SYN-C", day, None, "SYN-31", "합성업체"),
+    ]
+    with repo._db:
+        repo._db.executemany("""
+            INSERT INTO approval_catalog(approval_no_norm, approval_no, approval_date, first_approval_date,
+                                         model_code, device_name, importer, inferred_category, source_version)
+            VALUES (?1, ?1, ?2, ?3, ?4, '합성기기', ?5, 'generic', 'synthetic')
+        """, records)
+    match = repo.match_approval_catalog
+    candidates = match("제SYN-A호", "2012년 06월 30일", "syn 3", "합성업체")
+    assert [(c.approval_no, c.model_code) for c in candidates] == [
+        ("SYN-A", "SYN-1"), ("SYN-A", "SYN-2"), ("SYN-B", "SYN-3")]
+    assert [c.model_code for c in match("SYN-A", day, "SYN-4", "합성업체")] == ["SYN-1"]
+    assert [c.model_code for c in match("SYN-A", day, "SYN-2", "합성업체")] == ["SYN-2"]
+
+
+def test_korean_dates_normalize_and_validate_the_calendar(repo):
+    device = DeviceRecord(SERIAL, "SYN-M", "", "", "", "2012년 06월 30일", "2024년2월29일")
+    saved = repo.register_device(device, ["2012년 06월 31일", "2020년 2월 29일", "2023년 2월 29일"])
+    assert saved == replace(device, approval_date="2012-06-30", acquisition_date="2024-02-29",
+                            first_exam_date="2020-02-29", last_exam_date="2020-02-29")
+    with pytest.raises(DatabaseError) as error:
+        finalize(repo, exam_date="2023년 2월 29일")
+    assert error.value.code == "INVALID_RECORD"
+    saved = repo.register_device(replace(device, approval_date="43831.5", acquisition_date="2012.06"), [])
+    assert (saved.approval_date, saved.acquisition_date) == ("2020-01-01", "2012-06")
