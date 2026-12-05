@@ -1,0 +1,25 @@
+{
+  "preset_id": "ktl_record_default",
+  "orientation_rule": {"aspect": "portrait", "upside_down": "smaller_table_top"},
+  "editor_bars": {"h_bar_ratio": 0.55, "v_bar_ratio": 0.25},
+  "tables": {
+    "top": {
+      "target_width": 1400,
+      "crops": [
+        {"key": "maker", "rel_box": [0.290, 0.012, 0.992, 0.136], "route": "local"},
+        {"key": "device_name", "rel_box": [0.290, 0.150, 0.992, 0.278], "route": "local"},
+        {"key": "model_code", "rel_box": [0.290, 0.292, 0.992, 0.420], "route": "local"},
+        {"key": "approval_no", "rel_box": [0.290, 0.435, 0.992, 0.562], "route": "local", "strip_prefix": "제", "strip_suffix": "호"},
+        {"key": "approval_date", "rel_box": [0.290, 0.578, 0.992, 0.705], "route": "local"},
+        {"key": "serial_no", "rel_box": [0.290, 0.720, 0.992, 0.848], "route": "local", "is_key": true},
+        {"key": "acquisition_date", "rel_box": [0.290, 0.862, 0.992, 0.988], "route": "local"}
+      ]
+    },
+    "bottom": {
+      "target_width": 1400,
+      "crops": [
+        {"key": "past_dates", "rel_box": [0.008, 0.115, 0.176, 0.988], "route": "ai"}
+      ]
+    }
+  }
+}
