@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "b3-cropper"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["numpy", "opencv-python-headless", "Pillow>=10.1", "pypdfium2>=4", "onnxruntime"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["b3_cropper", "b3_local_ocr", "b3_device_db", "b3_vision_ai", "b3_exporter", "b3_controller"]
+
+[tool.setuptools.package-data]
+b3_cropper = ["presets/*.json"]
+b3_local_ocr = ["models/*.onnx"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

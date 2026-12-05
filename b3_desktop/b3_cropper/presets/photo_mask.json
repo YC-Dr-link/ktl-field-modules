@@ -1,0 +1,5 @@
+{
+  "preset_id": "photo_mask_default",
+  "landscape": {"rel_mask": [0.0, 0.84, 0.48, 1.0]},
+  "portrait": {"rel_mask": [0.0, 0.88, 0.65, 1.0]}
+}
