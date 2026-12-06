@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.test-tmp/
+Users*pytest-*/
+*.onnx
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+real/
+samples/
