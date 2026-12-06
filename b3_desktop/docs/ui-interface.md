@@ -1,0 +1,202 @@
+# B-3 데스크톱 UI 인터페이스 계약
+
+**대상**은 기록부와 LCD 측정 사진을 처리하는 독립 데스크톱 앱의 UI·통합 담당자다. 앱은 Python 3.11 이상에서 구성한 `ExamController`를 각 화면에 전달한다. LCD 검사 한 건은 **일련번호 하나와 작업자가 선택한 측정 사진 묶음 하나**에 대응한다.
+
+## 1. 작업대에서 세션 열기
+
+작업자가 스티커를 보고 측정 사진을 선택한 뒤 아래 순서로 호출한다. 예시의 `selected_paths`는 파일 경로 목록이다. 판독은 동기 호출이므로 긴 작업은 UI 이벤트 루프 밖에서 실행하고 결과를 화면에 전달한다.
+
+```python
+record, spec = controller.prepare_session(serial_no)
+session = controller.open_lcd_session(
+    serial_no, selected_paths, review_mode="manual", auto_run=False
+)
+inspection_id = session.session_uuid
+session.run_pipeline()
+photo_rows = session.photo_review_statuses()
+fields = session.active_items()
+```
+
+| 호출 | 반환 및 사용 방법 |
+|---|---|
+| `controller.search_devices(query)` | `list[DeviceRecord]`. 일련번호 검색 후보를 표시한다. |
+| `controller.prepare_session(serial_no)` | `(DeviceRecord 또는 None, ModelSpec)`. 등록된 기기는 `maker`, `model_code`, `approval_no`, `approval_date`, `last_exam_date`를 표시할 수 있다. 미등록 기기는 `record`가 `None`일 수 있다. |
+| `controller.open_lcd_session(serial_no, photo_paths, *, mask_preset_path=None, session_uuid=None, auto_run=True, review_mode="manual")` | `LcdExamSession`. 새 검사의 UUID는 백엔드가 생성한다. `auto_run=True`는 새 묶음을 즉시 판독한다. 복구한 초안에는 저장된 모드와 상태가 적용된다. |
+| `session.run_pipeline(photo_indices=None)` | `None`. 전체 또는 지정한 사진을 판독한다. 한 장만 재시도하려면 `session.run_pipeline([i])`를 호출한다. |
+| `session.photo_review_statuses()` | 최초 사진 전체에 대한 상태 목록. 사진 목록과 미완료 사유를 표시한다. |
+| `session.active_items()` | `list[ChunkReviewItem]`. 현재 템플릿에 연결된 필드를 사진 번호, 출력 순서, 필드 키 순으로 반환한다. |
+
+`review_mode="manual"`에서는 정상 후보도 사람이 확인한다. `"ai_assisted"`에서는 백엔드가 자동 승인 조건을 통과한 필드를 승인한다. UI는 `auto_run`으로 판독 시작 시점만 정한다. 사진과 페이지 인덱스는 모두 0부터 시작한다. 사진 번호는 백엔드의 촬영시각 정렬 순서를 따르므로 카드에는 받은 `photo_index`를 보관한다.
+
+## 2. 사진 목록과 필드 카드 그리기
+
+`photo_review_statuses()`의 반환형은 `list[PhotoReviewStatus]`다. 각 원소는 아래 키를 가진 딕셔너리다. `reason`은 화면 표시용이고, 분기는 `status`로 한다. 필드가 생성되지 않은 사진도 이 목록에 포함된다.
+
+```json
+{"photo_index": 0, "status": "needs_review", "field_keys": ["flow"], "reason": "판독값을 확인해 주세요."}
+```
+
+| status | 화면 표시 | 다음 동작 |
+|---|---|---|
+| `unread` | 판독 전 | 해당 사진 판독 |
+| `reading` | 판독 중 | 호출 완료 후 상태 재조회 |
+| `needs_template` | 템플릿 필요 | 템플릿 등록·선택 후 해당 사진 재판독 |
+| `failed` | 판독 실패 또는 재판독 필요 | 사유와 보관된 이전 검수값을 표시하고 재시도 |
+| `needs_review` | 값 확인 필요 | `field_keys`와 `reason`을 표시하고 필드 확인 |
+| `ready` | 사진 검수 완료 | 다음 사진으로 이동. 파일 생성 완료는 내보내기 성공 후 표시 |
+| `excluded` | 사진 제외 | 작업자가 입력한 제외 사유 표시 |
+
+필드 카드에는 `active_items()`에서 같은 `photo_index`의 항목을 찾아 **컬러 크롭 → 진단맵 → 편집 가능한 판독값** 순서로 배치한다.
+
+| `ChunkReviewItem` 속성 | UI에서의 의미 |
+|---|---|
+| `photo_index`, `template_key`, `template_revision`, `field_key` | 어느 사진·화면·필드를 확인 중인지 식별 |
+| `chunk_png_bytes`, `diag_png_bytes` | 88px 높이 컬러 크롭과 진단맵 PNG 바이트. 맵이 있을 때 동일 배율로 표시 |
+| `ai_raw_value`, `final_value` | AI 최초 문자열과 현재 검수 문자열. 소수점·끝자리 0을 보존해 표시 |
+| `gate_verdict` | 화질·형식 판정. `pass`도 직접 검수에서는 승인 전까지 미완료 |
+| `status`, `review_action` | 필드 상태는 `auto / needs_check / resolved`. 결정은 `pending / force_approved / edited / auto_confirmed / excluded` |
+| `priority_score` | 우선 검수 정렬에 쓰이는 점수. `session.review_items_by_priority()`는 점수 내림차순으로 보여주며 CSV 열 순서에는 영향을 주지 않는다. |
+
+## 3. 승인·수정·제외
+
+카드를 그릴 때 **그때의 세대와 템플릿 식별값**을 함께 보관한다. 클릭 시 이 값을 전달하면 사용자가 본 뒤 교체된 크롭에 승인이 붙는 일을 막을 수 있다. 아래에서 `edited_text`가 `None`이면 ‘맞음’, 문자열이면 ‘수정 후 다음’이다.
+
+```python
+i = item.photo_index
+identity = dict(
+    template_revision=item.template_revision,
+    expected_template_key=item.template_key,
+    expected_generation=session.photo_generation[i],
+)
+
+# 위 identity는 카드를 그릴 때 캡처하고, 아래 분기는 클릭 시 실행한다.
+if edited_text is None:
+    confirmed = session.approve_field(i, item.field_key, **identity)
+else:
+    confirmed = session.edit_field(i, item.field_key, edited_text, **identity)
+```
+
+두 호출 모두 갱신된 `ChunkReviewItem`을 반환한다. ‘다음’은 이미 읽은 결과 사이의 화면 이동이다. 한 사진에 필드가 여러 개면 각 호출의 성공을 확인한다. 두 번째 필드에서 실패해도 첫 번째로 성공한 결정은 저장되어 있다. 초안 저장 실패 시 해당 버튼을 성공 처리하지 말고 현재 상태를 다시 읽는다.
+
+- `session.exclude_field(i, field_key, reason, **identity)`는 갱신된 항목을 반환한다. CSV 필수 필드를 개별 제외하면 해당 사진은 계속 미완료다.
+- `session.exclude_photo(i, reason)`는 사진 전체를 제외하며 반환값은 `None`이다. 사유는 공백이 아닌 문자열이어야 한다.
+- ‘숫자 전환 중’ 전용 결정값은 현재 계약에 없다. 작업자가 제외를 선택한 경우 사유를 입력받을 수 있다.
+
+## 4. 화면 템플릿 등록·재판독
+
+`controller.list_serial_templates(serial_no)`는 기기에 등록된 `list[TemplateSpec]`을 반환한다. 기존 템플릿을 적용할 때는 `session.assign_template_and_reread(i, template_key)`를 호출해 해당 사진의 검수 항목을 받는다.
+
+`session.preview_lcd_panel(i, panel_mode="mono_lcd", canon_wh=(640, 320))`는 미리보기 PNG를 반환한다. 미등록 화면에서 LCD 좌표 자체가 없으면 마스킹된 전체 사진이 반환될 수 있다. 편집기에 저장하는 `rel_box`는 **바로 세운 패널 안**의 정규화 좌표 `(left, top, right, bottom)`이다. 전체 사진 좌표와 구분한다.
+
+```python
+from b3_cropper.contracts import TemplateFieldSpec, TemplateSpec
+
+field = TemplateFieldSpec(
+    field_key="flow", label="유량", rel_box=(0.15, 0.25, 0.80, 0.65),
+    convert="number", export_csv=True, export_order=0,
+)
+template = TemplateSpec(template_key="flow_panel", fields=(field,))
+saved = session.save_template_and_reread(template, photo_indices=[i])
+```
+
+예시 좌표는 실제 편집기의 선택값으로 교체한다. `convert`는 `"number"` 또는 `"x1000"`이다. 카드는 환산 전 값을 보여준다. 기존 양식 편집 시에는 `base = session.template_for_edit(key)`로 시작해 `session.save_template_and_reread(edited_template, photo_indices=[i], expected_template=base)`로 저장한다. `template_for_edit`의 반환형은 `TemplateSpec | None`, 저장의 반환형은 `TemplateSpec`이다. 삭제는 `session.delete_template(key) → bool`이다. `STALE_TEMPLATE`이면 최신 양식을 다시 열고, 성공 후에는 필드 카드와 식별값을 다시 읽는다.
+
+## 5. 작성 중 검사 복구·폐기
+
+```python
+drafts = controller.list_lcd_drafts()  # 일련번호로 좁히려면 list_lcd_drafts(serial_no)
+row = drafts[selected_row]
+session = controller.open_lcd_session(
+    row["serial_no"], [], session_uuid=row["session_uuid"], auto_run=False
+)
+photo_rows = session.photo_review_statuses()
+```
+
+초안 행의 키는 `serial_no`, `session_uuid`, `version`, `review_mode`, `updated_at`이다. UI는 선택한 행의 번호와 UUID로 다시 열고 남은 사진만 판독한다. `controller.update_serial(old_serial, new_serial)`로 기기 번호를 정정했다면 새 번호로 초안 목록을 다시 조회한다.
+
+**‘창 닫기’와 ‘초안 폐기’는 다른 동작이다.** 창을 닫으면 성공적으로 저장된 검수 내용은 이어하기 목록에 남는다. 작업자가 영구 폐기를 선택하면 `controller.delete_lcd_draft(session_uuid) → bool`을 호출한다. 삭제했으면 `True`, 이미 없으면 `False`다. 삭제된 초안을 열어 둔 창은 더 사용하지 않는다.
+
+## 6. 검사 확정과 파일 출력
+
+```python
+from b3_cropper.contracts import B3Error
+
+try:
+    saved_path = session.finalize_exam(out_path=path, fmt="csv", encoding="utf-8-sig")
+except B3Error as exc:
+    error_code, message = exc.code, exc.message
+    photo_rows = session.photo_review_statuses()
+```
+
+- `session.can_finalize() → bool`은 버튼 표시용이다. 클릭 시 `finalize_exam()`이 측정 사진과 필수 필드를 다시 검증한다. 모든 사진을 제외한 경우에도 출력이 차단된다.
+- 파일 하나는 `finalize_exam(out_path=..., fmt="csv" 또는 "txt") → Path`, 두 파일은 `finalize_exam(output_dir=...) → ExportResult`다. 결과 객체의 필드는 `exam_log_id`, `csv_path`, `txt_path`다. 디렉터리에는 `exam_<검사ID>.csv`와 `exam_<검사ID>.txt`가 생성된다. 위치 인자 `destination`, `out_path`, `output_dir` 중 정확히 하나만 지정한다.
+- 선택 인자는 `exam_date`, `encoding`(`"utf-8-sig"` 또는 `"cp949"`), `prev_exam_override`다. 검사일은 `YYYY-MM-DD` 사용을 권장하며, 생략하면 묶음에서 추정한 검사일을 사용한다. 직전검사일 또는 접수번호를 직접 지정하려면 최초 확정 때 `prev_exam_override`에 문자열을 준다.
+- CSV 한 행은 **첫 사진 촬영시각, 직전검사일 또는 지정값, 형식승인번호, 제조사, 일련번호, 확정 측정값들** 순이다. 백엔드가 촬영순과 필드 출력순을 적용하고 값을 환산한다.
+- **파일 쓰기 실패 후 재시도:** `controller.list_lcd_exam_summaries(serial_no)`에서 `export_state="export_pending"`인 행을 고른다. 같은 일련번호·UUID에 `photo_paths=[]`, `auto_run=False`로 세션을 열고 쓰기 가능한 경로로 다시 내보낸다. 이 경로는 확정 당시 행을 사용한다. `exported`는 파일 쓰기까지 성공한 상태다.
+
+## 7. 오류 처리
+
+UI는 사용자 메시지를 `B3Error.message`에서 읽고 `B3Error.code`로 분기한다. 아래는 화면에 복구 동작이 필요한 대표 코드다.
+
+| 코드 | UI 동작 |
+|---|---|
+| `UNCONFIRMED_VALUES` | 사진별 상태·사유를 다시 받아 미완료 카드로 이동 |
+| `INVALID_FIELD_VALUE`, `MISSING_EXCLUDE_REASON` | 입력을 유지하고 값 형식 또는 제외 사유를 수정 |
+| `STALE_REVIEW_ITEM`, `STALE_REQUEST_TOKEN` | 오래된 결과를 버리고 카드·세대·현재 상태를 재조회 |
+| `STALE_TEMPLATE`, `REASSIGN_FAILED` | 최신 양식 또는 대상 사진을 확인하고 지정·재판독 |
+| `PHOTO_READ_IN_PROGRESS` | 진행 중 판독이 끝난 후 해당 카드 재조회 |
+| `DRAFT_CONFLICT` | 다른 창의 변경·초안 폐기 등을 고려해 목록을 갱신하고 남아 있는 최신 초안을 다시 열기 |
+| `DEVICE_SERIAL_CHANGED`, `SESSION_CONFLICT` | 일련번호·세션 UUID가 해당 검사와 일치하는지 확인 |
+| `WRITE_FAILED`, `EXPORT_IO_ERROR`, `ENCODING_ERROR` | 경로·인코딩을 바로잡고, DB 확정 후 실패했으면 같은 UUID로 재출력 |
+| `MISSING_LCD_COMPONENTS` | 앱 시작 코드에 LCD 판독기·검증기·렌더러 연결이 빠졌는지 확인 |
+
+## 8. 확정 이력과 검수 이미지 조회
+
+```python
+logs = controller.list_lcd_exam_summaries(serial_no)
+log_id = logs[selected_row]["exam_log_id"]
+chunks = controller.list_exam_chunks_metadata(log_id)
+png = controller.get_chunk_png(chunks[selected_field]["id"])
+```
+
+- `logs`는 딕셔너리 목록이다. 키는 `exam_log_id, session_uuid, serial_no, exam_date, photo_first, export_state, values`다.
+- 필드 메타데이터에는 `id, photo_index, template_key, template_revision, field_key, gate_verdict, ai_raw_value, final_value, review_action, review_source, exclude_reason, rot_cw, lcd_box_ltrb_json, source_sha256`이 들어 있다. 이미지 자체는 `get_chunk_png(id) → bytes | None`로 별도 조회한다.
+- 사람이 검증한 데이터셋에는 `review_source`가 `human_approved` 또는 `human_edited`인 필드를 사용한다. 나머지 출처는 `ai_auto`, `human_excluded`, 과거 출처 미상(`None`)이다. 수정 사례 조회는 `controller.list_human_corrections(serial_no)`다.
+- 재판독으로 대체된 이전 검수는 작성 중에는 `session.superseded_reviews()`, 확정 후에는 `controller.list_superseded_reviews(log_id)`로 조회한다. 과거 크롭은 해당 목록의 ID로 `controller.get_superseded_crop(history_id) → bytes | None`를 호출한다. 기존 크롭 ID와 대체 이력 ID는 각 목록에서 따로 얻는다.
+
+## 9. 기록부 PDF 화면과 일반 사진 내보내기
+
+`controller.ingest_pdf(pdf_path, preset=None) → list[IngestPageResult]`는 페이지별 결과를 반환한다. `page_index`, `serial_no`, `record`, `warnings`, `field_statuses`, `field_crops`, `catalog_candidates`, `past_dates`를 사용한다.
+
+| 페이지 상태 | UI 동작 |
+|---|---|
+| `skipped_existing` | 기존 기기 표시 |
+| `registered_new` | 신규 등록 완료 표시 |
+| `needs_check` | 경고와 필드별 PNG 표시. 일련번호 확인 후 `controller.ingest_page_with_serial(pdf_path, page_index, serial_no, preset=None)`로 한 페이지만 다시 읽기 |
+
+사람이 최종 확인한 기기는 `controller.confirm_device(record, past_dates, selected_candidate=candidate) → DeviceRecord`로 저장한다. 대장 후보 선택이 필요 없으면 `selected_candidate`를 생략한다.
+
+일반 사진 화면의 `controller.finalize_and_export(...)`, `controller.finalize_batch_and_export(...)`는 사진당 값 하나를 받는다. `PhotoValue`는 `photo_index` 기준으로 출력하며 누락·중복을 거부한다. 동일 검사 재시도에는 같은 `retry_key`와 같은 검사 내용을 전달한다. 다른 내용으로 키를 재사용하면 `RETRY_KEY_CONFLICT`다. **LCD 필드 크롭·사람 승인 출처가 필요한 화면의 저장 진입점은 `session.finalize_exam()`이다.**
+
+## 부록. 앱 시작 시 컨트롤러 구성
+
+아래 예시는 앱 통합 담당자가 한 번 수행한다. `db_path`는 노트북의 쓰기 가능한 DB 경로, `model_path`는 배포한 ONNX 모델 경로다. 앱 종료 시 `repo.close()`를 호출한다.
+
+```python
+from b3_controller import ExamController
+from b3_cropper import doc_cropper, photo_masker, DefaultStage2CpuProcessor
+from b3_device_db import SQLiteDeviceRepository
+from b3_exporter import CsvTxtExporter
+from b3_local_ocr import OnnxLocalOCREngine
+from b3_vision_ai import AdapterVisionAI, AdapterStage1Extractor, AdapterStage3QualityGate
+
+repo = SQLiteDeviceRepository(db_path)
+controller = ExamController(
+    cropper=doc_cropper, masker=photo_masker, ocr=OnnxLocalOCREngine(model_path),
+    repo=repo, exporter=CsvTxtExporter(), vision=AdapterVisionAI(send_document),
+    stage1=AdapterStage1Extractor(send_lcd), stage2=DefaultStage2CpuProcessor(),
+    stage3=AdapterStage3QualityGate(send_quality),
+)
+```
+
+실제 전송 함수는 앱이 주입한다. `send_document(prompt, png_bytes, json_schema)`는 파싱된 딕셔너리를 반환한다. `send_lcd(request)`, `send_quality(request)`는 각각 요청의 `config`, `prompt`, `json_schema`와 이미지 바이트(`png_bytes`, `sheet_png_bytes`)를 사용해 파싱된 딕셔너리를 반환한다.

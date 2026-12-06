@@ -11,6 +11,8 @@ pytest -q tests
 
 ## LCD 묶음 판독과 검수
 
+화면별 입력·반환 타입, 검수 상태, 이어하기 및 오류 처리는 [데스크톱 UI 인터페이스 계약](docs/ui-interface.md)을 참고한다.
+
 1. 일련번호와 측정 사진 목록으로 `controller.open_lcd_session(serial_no, photo_paths)`를 호출한다. 기본 `review_mode="manual"`에서는 사람이 모든 필드를 확인한다. `"ai_assisted"`에서는 화질·형식 검사를 통과하고 주의 이력이 없는 필드를 자동 승인한다. `auto_run=False`는 판독 시작만 미룬다.
 2. `session.photo_review_statuses()`는 촬영 순서대로 **모든 사진**의 `photo_index`(0부터), `status`, `field_keys`, `reason`을 반환한다. 상태는 `unread`, `reading`, `needs_template`, `failed`, `needs_review`, `ready`, `excluded`이다. UI는 상태별 표시와 이동을 담당한다.
 3. `active_items()`에서 크롭과 판독값을 보여준 뒤 `approve_field()` 또는 `edit_field()`로 검수를 저장한다. 화면 템플릿이 없으면 `preview_lcd_panel()`로 이미지를 보여주고, `save_template_and_reread(template, photo_indices=[index])`로 해당 사진을 다시 읽는다. 측정 대상에서 사진 전체를 빼려면 `exclude_photo(index, reason)`으로 사유를 기록한다.
