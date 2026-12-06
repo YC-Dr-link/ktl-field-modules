@@ -4,6 +4,20 @@
 
 ## 1. 작업대에서 세션 열기
 
+### 설정 화면에서 API 키 등록
+
+`controller.save_api_key(provider, api_key) → None`을 저장 버튼에서 호출한다. 공급자 ID는
+`"gemini"`와 `"openai"`다. 같은 공급자에 다시 저장하면 해당 키만 교체한다. Windows의 현재
+사용자 자격 증명 저장소를 사용하므로 앱을 다시 열어도 유지된다. 성공한 뒤 화면의 입력란을 비우고
+`controller.has_api_key(provider) → bool`로 등록 여부를 표시한다. 등록 상태는 API 인증 성공 여부와 별개다.
+
+빈 키나 내부 공백에는 `INVALID_API_KEY`, 지원하지 않는 공급자에는 `INVALID_API_PROVIDER`가 발생한다.
+저장소 접근 실패는 `CREDENTIAL_STORE_UNAVAILABLE` 또는 `CREDENTIAL_STORE_ERROR`로 처리한다.
+부록의 전송 콜백은 요청을 보낼 때 `b3_controller.api_keys.read_api_key(provider)`로 등록된
+문자열을 얻을 수 있다. 미등록이면 `None`이므로 해당 공급자의 키 입력을 안내한다.
+
+### 측정 사진 묶음 시작
+
 작업자가 스티커를 보고 측정 사진을 선택한 뒤 아래 순서로 호출한다. 예시의 `selected_paths`는 파일 경로 목록이다. 판독은 동기 호출이므로 긴 작업은 UI 이벤트 루프 밖에서 실행하고 결과를 화면에 전달한다.
 
 ```python

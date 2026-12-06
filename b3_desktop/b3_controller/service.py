@@ -12,6 +12,7 @@ from b3_cropper.contracts import (
     ReviewMode, SafeImage, TemplateSpec, TileSheetBundle, ValueEdit, ValueStatus, _read_preset,
 )
 
+from .api_keys import ApiKeyProvider, has_api_key, save_api_key
 from .protocols import (
     DeviceRepository, DocCropper, Exporter, LcdDeviceRepository, LcdDraftDeletion, LocalOCREngine, PhotoMasker,
     Stage1Extractor, Stage2CpuProcessor, Stage3QualityGate, TileRenderer, VisionAIClient,
@@ -152,6 +153,13 @@ class ExamController:
 
     def list_serial_templates(self, serial_no: str) -> list[TemplateSpec]:
         return cast(LcdDeviceRepository, self._repo).list_serial_templates(serial_no)
+
+    def save_api_key(self, provider: ApiKeyProvider, api_key: str) -> None:
+        """Register or replace a Gemini or OpenAI key for this Windows user."""
+        save_api_key(provider, api_key)
+
+    def has_api_key(self, provider: ApiKeyProvider) -> bool:
+        return has_api_key(provider)
 
     def list_lcd_exam_summaries(self, serial_no: str | None = None) -> list[dict[str, object]]:
         return [asdict(row) for row in cast(LcdDeviceRepository, self._repo).list_lcd_exam_summaries(serial_no or "")]
