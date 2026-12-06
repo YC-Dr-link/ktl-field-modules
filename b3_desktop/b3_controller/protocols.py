@@ -1,11 +1,11 @@
 """Structural interfaces for the operations used by the exam controller."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
 from b3_cropper.contracts import (
-    ApprovalCatalogEntry, ChunkReviewItem, ConvertMode, DeviceRecord, ExamTarget, ExportRow,
+    ApprovalCatalogEntry, ChunkReviewItem, ConfirmedPhotoExam, ConvertMode, DeviceRecord, ExamTarget, ExportRow,
     FieldChunk, GateVerdict, HumanCorrectionRecord, LcdExamSummaryRow, LocalCrop, MaskedBatch,
     ModelSpec, PageCropBundle, PanelMode, PhotoValue, PreAICheckResult, SafeImage, Stage1Result,
     TemplateSpec, TileSheetBundle, ValueEdit, ValueStatus,
@@ -78,6 +78,11 @@ class DeviceRepository(Protocol):
         sha256_by_name: dict[str, str], *, edits: Sequence[ValueEdit] = (),
     ) -> None: ...
 
+    def export_photo_batch(
+        self, exams: Sequence[ConfirmedPhotoExam], publish: Callable[[list[DeviceRecord | None]], Path],
+        *, retry_key: str | None = None,
+    ) -> Path: ...
+
 
 @runtime_checkable
 class PhotoMasker(Protocol):
@@ -138,8 +143,23 @@ class Stage3QualityGate(Protocol):
     def evaluate_sheets(self, sheets: Sequence[TileSheetBundle]) -> dict[str, GateVerdict]: ...
 
 
+class LcdDraftDeletion(Protocol):
+    def delete_lcd_draft(self, session_uuid: str) -> bool: ...
+
+
 @runtime_checkable
 class LcdDeviceRepository(DeviceRepository, Protocol):
+    def save_lcd_draft(
+        self, serial_no: str, session_uuid: str, expected_version: int, payload: str,
+        blobs: dict[str, bytes],
+    ) -> int: ...
+
+    def load_lcd_draft(
+        self, serial_no: str, session_uuid: str,
+    ) -> tuple[int, str, dict[str, bytes]] | None: ...
+
+    def list_lcd_drafts(self, serial_no: str = "") -> list[dict[str, object]]: ...
+
     def get_by_serial(self, serial_no: str) -> DeviceRecord | None: ...
 
     def get_lcd_exam_photo_first(self, exam_log_id: int) -> str: ...
@@ -156,18 +176,28 @@ class LcdDeviceRepository(DeviceRepository, Protocol):
 
     def upsert_serial_template(
         self, serial_no: str, template: TemplateSpec, *, bump_revision_on_change: bool = True,
+        expected_template: TemplateSpec | None = None, expect_new: bool = False,
     ) -> TemplateSpec: ...
 
-    def delete_serial_template(self, serial_no: str, template_key: str) -> None: ...
+    def delete_serial_template(self, serial_no: str, template_key: str, *,
+                               expected_template: TemplateSpec | None = None, expect_absent: bool = False) -> None: ...
 
     def finalize_lcd_exam(
         self, *, session_uuid: str, serial_no: str, exam_date: str, photo_first: str,
         formatted_values: Sequence[str], sha256_by_name: dict[str, str], chunks: Sequence[ChunkReviewItem],
         ensure_unregistered: bool = True, expected_device_id: int | None = None,
-        export_last_exam_date_override: str | None = None,
+        export_last_exam_date_override: str | None = None, draft_version: int | None = None,
+        review_mode: Literal["manual", "ai_assisted"] | None = None,
+        excluded_photos: dict[int, str] | None = None,
+        expected_templates: Sequence[TemplateSpec] | None = None,
+        superseded_reviews: Sequence[ChunkReviewItem] = (),
     ) -> tuple[int, str | None, DeviceRecord]: ...
 
     def mark_exam_exported(self, exam_log_id: int) -> None: ...
+
+    def list_superseded_reviews(self, exam_log_id: int) -> list[dict[str, object]]: ...
+
+    def get_superseded_crop(self, history_id: int) -> bytes | None: ...
 
     def list_lcd_exam_summaries(self, serial_no: str = "") -> list[LcdExamSummaryRow]: ...
 

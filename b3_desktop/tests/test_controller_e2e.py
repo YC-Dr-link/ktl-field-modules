@@ -407,7 +407,7 @@ def test_ast_controller_imports_zero_sibling_implementations():
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 if node.level:
-                    assert node.level == 1 and node.module in {"protocols", "service", "lcd_session"}
+                    assert node.level == 1 and node.module in {"protocols", "service", "lcd_session", "draft"}
                     continue
                 names = [node.module]
             elif isinstance(node, ast.Import):
@@ -779,3 +779,75 @@ def test_failed_batch_preserves_file_and_all_history(tmp_path, controller, failu
     assert export.call_count == int(failure == "export")
     assert target.read_bytes() == b"previous export"
     assert exam_logs(tmp_path) == []
+
+
+@pytest.fixture
+def photo_export_case(tmp_path, make_photo, repo):
+    controller = ExamController(cropper=doc_cropper, ocr=Mock(), repo=repo, masker=photo_masker,
+                                vision=Mock(), exporter=CsvTxtExporter())
+    batch = photo_masker.mask_photos([make_photo("20261020_100000.jpg"), make_photo("20261020_090000.jpg")])
+    values = [PhotoValue(i, raw, "number", "confirmed") for i, raw in enumerate(("10", "20"))]
+    sessions = []
+    for serial in (DEVICE.serial_no, "SN-SECOND"):
+        controller.confirm_device(replace(DEVICE, serial_no=serial), PAST)
+        sessions.append((serial, DAY, batch, values, None, ()))
+    return controller, sessions, tmp_path / "photos.csv"
+
+
+@pytest.mark.parametrize("indices", [(0,), (0, 1, 2), (0, 0), (0, 2), (-1, 1)])
+def test_photo_export_requires_one_value_per_screen(photo_export_case, tmp_path, indices):
+    controller, sessions, target = photo_export_case
+    serial, day, batch, values, _, _ = sessions[0]
+    invalid = [replace(values[0], photo_index=index) for index in indices]
+    with pytest.raises(ControllerError):
+        controller.finalize_and_export(serial, day, batch, invalid, target)
+    assert not target.exists() and exam_logs(tmp_path) == []
+
+
+def test_photo_export_orders_csv_and_history_by_photo_index(photo_export_case, tmp_path):
+    controller, sessions, target = photo_export_case
+    serial, day, batch, values, _, _ = sessions[0]
+    controller.finalize_and_export(serial, day, batch, values[::-1], target)
+    with target.open(encoding="utf-8-sig", newline="") as stream:
+        row, = csv.reader(stream)
+    assert row[-2:] == json.loads(exam_logs(tmp_path)[0][2]) == ["10", "20"]
+
+
+@pytest.mark.parametrize("retry_key", [None, "rollback-test"])
+def test_second_device_failure_rolls_back_photo_batch(photo_export_case, tmp_path, repo, retry_key):
+    controller, sessions, target = photo_export_case
+    target.write_bytes(b"previous export")
+    with closing(sqlite3.connect(tmp_path / DB_NAME)) as db:
+        db.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON exam_logs
+                      WHEN NEW.device_id = (SELECT id FROM devices WHERE serial_no='SN-SECOND')
+                      BEGIN SELECT RAISE(ABORT, 'second device failed'); END""")
+        options = {} if retry_key is None else {"retry_key": retry_key}
+        with pytest.raises(B3Error, match="second device failed"):
+            controller.finalize_batch_and_export(sessions, target, **options)
+        assert exam_logs(tmp_path) == []
+        assert all(repo.get_by_serial(s[0]).last_exam_date == max(PAST) for s in sessions)
+        assert target.read_bytes() == b"previous export"
+        db.execute("DROP TRIGGER fail_second")
+    controller.finalize_batch_and_export(sessions, target, **options)
+    assert len(exam_logs(tmp_path)) == 2
+
+
+def test_photo_batch_retry_reopens_frozen_export(photo_export_case, tmp_path, monkeypatch):
+    controller, sessions, target = photo_export_case
+    with monkeypatch.context() as patch:
+        patch.setattr(controller._exporter, "export", Mock(side_effect=OSError("disk full")))
+        with pytest.raises(OSError, match="disk full"):
+            controller.finalize_batch_and_export(sessions, target, retry_key="inspection-1")
+    history = exam_logs(tmp_path)
+    assert len(history) == 2 and not target.exists()
+    with SQLiteDeviceRepository(tmp_path / DB_NAME) as reopened:
+        resumed = ExamController(cropper=doc_cropper, ocr=Mock(), repo=reopened, masker=photo_masker,
+                                 vision=Mock(), exporter=CsvTxtExporter())
+        for _ in range(2):
+            resumed.finalize_batch_and_export(sessions, target, retry_key="inspection-1")
+            with target.open(encoding="utf-8-sig", newline="") as stream:
+                assert [(r[1], r[4]) for r in csv.reader(stream)] == [(max(PAST), s[0]) for s in sessions]
+            assert exam_logs(tmp_path) == history
+        with pytest.raises(B3Error):
+            resumed.finalize_batch_and_export(sessions[::-1], target, retry_key="inspection-1")
+        assert exam_logs(tmp_path) == history

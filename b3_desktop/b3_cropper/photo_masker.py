@@ -68,18 +68,21 @@ def mask_photos(paths: Iterable[str | Path], preset_path: str | Path | None = No
     """Return clean PNGs in capture order. The mtime fallback uses local wall time."""
     masks = _photo_masks(preset_path)
     items = []
-    hashes = {}
+    names = set()
     for value in paths:
         path = Path(value)
-        if path.name in hashes:
+        if path.name in names:
             raise CropError("DUPLICATE_NAME", f"Ambiguous source filename {path.name}")
         captured, digest, png = _masked_photo(path, masks)
-        hashes[path.name] = digest
+        names.add(path.name)
         items.append((captured, path.name, digest, png))
     if not items:
         raise CropError("EMPTY_BATCH", "At least one photo is required")
     items.sort(key=lambda item: (item[0], item[1]))
+    screens = []
+    hashes = {}
+    for index, (_, name, digest, data) in enumerate(items):
+        screens.append(SafeImage(f"screen_{index:02d}", data, digest))
+        hashes[name] = digest
     first = items[0][0]
-    screens = tuple(SafeImage(f"screen_{i:02d}", data, digest)
-                    for i, (_, _, digest, data) in enumerate(items))
-    return MaskedBatch(first.date().isoformat(), first.strftime("%Y%m%d%H%M%S"), screens, hashes)
+    return MaskedBatch(first.date().isoformat(), first.strftime("%Y%m%d%H%M%S"), tuple(screens), hashes)

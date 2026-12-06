@@ -10,6 +10,8 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+
+from test_lcd_pipeline_e2e import approve_clear_fields
 from PIL import Image
 
 import b3_cropper
@@ -166,7 +168,7 @@ def test_controller_public_queries(controller, paths, tmp_path):
     controller.save_serial_template(SERIAL, PANEL)
     session = controller.open_lcd_session(SERIAL, paths)
     edited = session.edit_field(0, "flow", "7")
-    assert session.confirm_all_auto() == 1
+    assert approve_clear_fields(session) == 1
     result = session.finalize_exam(output_dir=tmp_path / "outputs")
     assert isinstance(result, ExportResult)
     summary, = controller.list_lcd_exam_summaries()
@@ -201,9 +203,14 @@ def test_preview_and_delete_restore_discovery(controller, paths, transport, make
     others = [item for item in session.active_items() if item.photo_index == 1]
     token = session.request_token
     assert session.delete_template(PANEL.template_key) and session.request_token > token
-    assert session.stage1_by_photo[0].status == "discovery" and not session.stage1_by_photo[0].raw_values
-    assert 0 not in session.active_template_by_photo and 0 not in session.excluded_photos
-    assert session.preview_panel_by_photo[0] == cpu.extract_lcd_panel(session.batch.screens[0], session.stage1_by_photo[0])[0]
+    assert 0 not in session.active_template_by_photo
+    if excluded:
+        assert session.excluded_photos[0] == "temporary"
+    else:
+        assert session.stage1_by_photo[0].status == "discovery" and not session.stage1_by_photo[0].raw_values
+        assert 0 not in session.excluded_photos
+        assert session.preview_panel_by_photo[0] == cpu.extract_lcd_panel(
+            session.batch.screens[0], session.stage1_by_photo[0])[0]
     assert session.active_items() == others and all(item.photo_index == 1 for item in others)
     assert list(session.templates.values()) == controller.list_serial_templates(SERIAL) == [other]
     assert session.delete_template(PANEL.template_key) is False
@@ -211,12 +218,12 @@ def test_preview_and_delete_restore_discovery(controller, paths, transport, make
 
 def test_caution_refresh_and_transaction_guard(controller, paths, tmp_path):
     controller.save_serial_template(SERIAL, PANEL)
-    reviewed = controller.open_lcd_session(SERIAL, paths)
-    stale = controller.open_lcd_session(SERIAL, paths)
-    assert reviewed.confirm_all_auto() == 2
+    reviewed = controller.open_lcd_session(SERIAL, paths, review_mode="ai_assisted")
+    stale = controller.open_lcd_session(SERIAL, paths, review_mode="ai_assisted")
+    assert reviewed.confirm_all_auto() == 0
     with SQLiteDeviceRepository(tmp_path / "review.db") as concurrent:
         concurrent.upsert_serial_template(SERIAL, replace(PANEL, fields=(replace(FLOW, caution_count=1), MASS)))
-    assert stale.confirm_all_auto() == 1
+    assert stale.confirm_all_auto() == 0
     assert stale.active_items()[0].status == "needs_check" and not stale.can_finalize()
     with pytest.raises(DeviceDBError) as error:
         reviewed.finalize_exam(output_dir=tmp_path / "reviews")
@@ -234,7 +241,7 @@ def test_pending_export_resume(active, override, controller, repo, transport, pa
     controller.confirm_device(device, ["2024-10-01"])
     controller.save_serial_template(SERIAL, PANEL)
     original = controller.open_lcd_session(SERIAL, paths)
-    original.confirm_all_auto()
+    approve_clear_fields(original)
     with pytest.raises(B3Error) as error:
         original.finalize_exam(paths[0] / "blocked.csv", prev_exam_override=override)
     assert error.value.code == "WRITE_FAILED"
@@ -254,7 +261,7 @@ def test_pending_export_resume(active, override, controller, repo, transport, pa
         with pytest.raises(B3Error) as unconfirmed:
             retry.finalize_exam(tmp_path)
         assert unconfirmed.value.code == "UNCONFIRMED_VALUES"
-        assert retry.confirm_all_auto() == 2
+        assert approve_clear_fields(retry) == 2
         hashes = retry.batch.sha256_by_name
         batch = retry.batch
         retry.batch = replace(batch, sha256_by_name=dict.fromkeys(hashes, "f" * 64))
@@ -263,7 +270,7 @@ def test_pending_export_resume(active, override, controller, repo, transport, pa
         assert mismatch.value.code == "SESSION_CONFLICT"
         retry.batch = batch
     result = retry.finalize_exam(tmp_path, prev_exam_override="2022-11-01")
-    expected = [original.batch.photo_first, "2022-11-01" if override is None else override,
+    expected = [original.batch.photo_first, "2024-10-01" if override is None else override,
                 device.approval_no, "Original", SERIAL, "1.20", "3"]
     assert csv_row(result.csv_path) == expected
     assert result.txt_path.read_text(encoding="utf-8-sig").splitlines() == ["\t".join(expected)]
@@ -297,7 +304,7 @@ def test_named_field_mismatch_with_identical_formatted_values(repo):
 def test_directory_retry_after_only_csv_was_written(controller, paths, tmp_path):
     controller.save_serial_template(SERIAL, PANEL)
     session = controller.open_lcd_session(SERIAL, paths)
-    session.confirm_all_auto()
+    approve_clear_fields(session)
     directory = tmp_path / "output"
     blocked_txt = directory / "exam_1.txt"
     blocked_txt.mkdir(parents=True)

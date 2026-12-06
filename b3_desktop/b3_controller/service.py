@@ -7,13 +7,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 from b3_cropper.contracts import (
-    ApprovalCatalogEntry, B3Error, ConvertMode, CropError, DeviceRecord, ExamSessionReadResult, ExamTarget,
+    ApprovalCatalogEntry, B3Error, ConfirmedPhotoExam, ConvertMode, CropError, DeviceRecord, ExamSessionReadResult, ExamTarget,
     ExportRow, IngestPageResult, LocalCrop, MaskedBatch, ModelSpec, PageCropBundle, PhotoValue, PreAICheckResult,
-    SafeImage, TemplateSpec, TileSheetBundle, ValueEdit, ValueStatus, _read_preset,
+    ReviewMode, SafeImage, TemplateSpec, TileSheetBundle, ValueEdit, ValueStatus, _read_preset,
 )
 
 from .protocols import (
-    DeviceRepository, DocCropper, Exporter, LcdDeviceRepository, LocalOCREngine, PhotoMasker,
+    DeviceRepository, DocCropper, Exporter, LcdDeviceRepository, LcdDraftDeletion, LocalOCREngine, PhotoMasker,
     Stage1Extractor, Stage2CpuProcessor, Stage3QualityGate, TileRenderer, VisionAIClient,
 )
 
@@ -156,6 +156,19 @@ class ExamController:
     def list_lcd_exam_summaries(self, serial_no: str | None = None) -> list[dict[str, object]]:
         return [asdict(row) for row in cast(LcdDeviceRepository, self._repo).list_lcd_exam_summaries(serial_no or "")]
 
+    def list_lcd_drafts(self, serial_no: str = "") -> list[dict[str, object]]:
+        """List recoverable inspections independently of finalized exam history."""
+        return cast(LcdDeviceRepository, self._repo).list_lcd_drafts(serial_no)
+
+    def delete_lcd_draft(self, session_uuid: str) -> bool:
+        return cast(LcdDraftDeletion, self._repo).delete_lcd_draft(session_uuid)
+
+    def list_superseded_reviews(self, exam_log_id: int) -> list[dict[str, object]]:
+        return cast(LcdDeviceRepository, self._repo).list_superseded_reviews(exam_log_id)
+
+    def get_superseded_crop(self, history_id: int) -> bytes | None:
+        return cast(LcdDeviceRepository, self._repo).get_superseded_crop(history_id)
+
     def list_exam_chunks_metadata(self, exam_log_id: int) -> list[dict[str, object]]:
         return cast(LcdDeviceRepository, self._repo).list_exam_chunks_metadata(exam_log_id)
 
@@ -182,6 +195,7 @@ class ExamController:
     def open_lcd_session(
         self, serial_no: str, photo_paths: Sequence[str | Path], *,
         mask_preset_path: str | Path | None = None, session_uuid: str | None = None, auto_run: bool = True,
+        review_mode: ReviewMode = "manual",
     ) -> "LcdExamSession":
         from .lcd_session import LcdExamSession
 
@@ -193,9 +207,10 @@ class ExamController:
             session_uuid=session_uuid, repo=cast(LcdDeviceRepository, self._repo), exporter=self._exporter,
             stage1=self._stage1, stage2=self._stage2, stage3=self._stage3,
             compose_sheets=self._compose_sheets, render_diag_png=self._render_diag_png,
-            resume_without_photos=not auto_run,
+            resume_without_photos=not auto_run, review_mode=review_mode,
         )
-        if auto_run:
+        restored = session._open_draft()
+        if auto_run and not restored:
             session.run_pipeline()
         return session
 
@@ -498,13 +513,14 @@ class ExamController:
         confirmed_values: Sequence[tuple[str, ConvertMode] | PhotoValue], out_path: str | Path, *,
         fmt: Literal["csv", "txt"] = "csv", encoding: Literal["utf-8-sig", "cp949"] = "utf-8-sig",
         prev_exam_override: str | None = None, edits: Sequence[ValueEdit] = (),
+        retry_key: str | None = None,
     ) -> Path:
         session = (serial_no, exam_date, batch, confirmed_values, prev_exam_override, edits)
-        return self.finalize_batch_and_export([session], out_path, fmt=fmt, encoding=encoding)
+        return self.finalize_batch_and_export([session], out_path, fmt=fmt, encoding=encoding, retry_key=retry_key)
 
     def _prepare_exam(
-        self, exam_date: str, confirmed_values: Sequence[tuple[str, ConvertMode] | PhotoValue],
-    ) -> tuple[str, list[str]]:
+        self, exam_date: str, batch: MaskedBatch, confirmed_values: Sequence[tuple[str, ConvertMode] | PhotoValue],
+    ) -> tuple[str, tuple[str, ...]]:
         if not confirmed_values or any(
             isinstance(item, PhotoValue) and item.status in ("needs_check", "failed")
             for item in confirmed_values
@@ -513,29 +529,36 @@ class ExamController:
         day = _normalized_day(exam_date)
         if day is None:
             raise ControllerError("INVALID_EXAM_DATE", "유효한 검사 날짜를 입력해 주세요.")
-        formatted = []
-        for item in confirmed_values:
+        # Legacy callers can supply only photo hashes or positional values, without screen bytes.
+        count = len(batch.screens) or len(batch.sha256_by_name) or len(confirmed_values)
+        if len(confirmed_values) != count:
+            raise ControllerError("PHOTO_VALUE_COUNT", "사진마다 측정값을 하나씩 확인해 주세요.")
+        by_index = {}
+        for position, item in enumerate(confirmed_values):
+            index = item.photo_index if isinstance(item, PhotoValue) else position
+            if type(index) is not int or not 0 <= index < count or index in by_index:
+                raise ControllerError("INVALID_PHOTO_INDEX", "측정값의 사진 번호를 확인해 주세요.")
             raw, convert = (item.raw_value, item.convert) if isinstance(item, PhotoValue) else item
-            formatted.append(self._exporter.format_value(raw, convert))
-        return day, formatted
+            by_index[index] = (raw, convert)
+        return day, tuple(self._exporter.format_value(*by_index[index]) for index in range(count))
 
     def finalize_batch_and_export(
         self, sessions: Sequence[ExamSession], out_path: str | Path, *,
         fmt: Literal["csv", "txt"] = "csv", encoding: Literal["utf-8-sig", "cp949"] = "utf-8-sig",
+        retry_key: str | None = None,
     ) -> Path:
-        rows = []
-        history = []
+        """Reuse a retry_key for the same inspection to re-export its frozen rows."""
+        if retry_key is not None and (not _utf8_text(retry_key) or not retry_key.strip()):
+            raise ControllerError("INVALID_RETRY_KEY", "유효한 재시도 식별자를 입력해 주세요.")
+        exams = []
         for serial, exam_date, batch, values, prev_exam_override, edits in sessions:
-            day, formatted = self._prepare_exam(exam_date, values)
-            record, _ = self._repo.lookup_for_exam(serial)
-            rows.append(ExportRow(batch.photo_first, serial, record, tuple(formatted), prev_exam_override))
-            if record is not None:
-                history.append((serial, day, batch, formatted, edits))
+            day, formatted = self._prepare_exam(exam_date, batch, values)
+            exams.append(ConfirmedPhotoExam(serial, day, batch.photo_first, formatted,
+                                            dict(batch.sha256_by_name), prev_exam_override, tuple(edits)))
 
-        saved_path = self._exporter.export(rows, out_path, fmt=fmt, encoding=encoding)
-        for serial, day, batch, formatted, edits in history:
-            if edits:
-                self._repo.record_exam(serial, day, batch.photo_first, formatted, batch.sha256_by_name, edits=edits)
-            else:
-                self._repo.record_exam(serial, day, batch.photo_first, formatted, batch.sha256_by_name)
-        return saved_path
+        def publish(records: list[DeviceRecord | None]) -> Path:
+            rows = [ExportRow(exam.photo_first, exam.serial_no, record, exam.values, exam.prev_exam_override)
+                    for exam, record in zip(exams, records, strict=True)]
+            return self._exporter.export(rows, out_path, fmt=fmt, encoding=encoding)
+
+        return self._repo.export_photo_batch(exams, publish, retry_key=retry_key)

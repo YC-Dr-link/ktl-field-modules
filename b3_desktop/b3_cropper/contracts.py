@@ -3,7 +3,7 @@
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypedDict
 
 CropRoute = Literal["local", "ai", "skip"]
 ValueStatus = Literal["auto", "needs_check", "confirmed", "edited", "failed"]
@@ -24,6 +24,8 @@ GateVerdictCode = Literal[
     "unverified",
 ]
 ReviewAction = Literal["pending", "auto_confirmed", "force_approved", "edited", "excluded"]
+ReviewMode = Literal["manual", "ai_assisted"]
+PhotoReviewStatusCode = Literal["unread", "reading", "needs_template", "failed", "needs_review", "ready", "excluded"]
 ExportState = Literal["export_pending", "exported"]
 Stage3EnginePreset = Literal["sol_medium", "gemini_flash_low"]
 
@@ -33,6 +35,13 @@ DIRECTION_TO_ROT_CW: dict[str, RotationCW] = {
     "bottom": 180,
     "left": 90,
 }
+
+
+class PhotoReviewStatus(TypedDict):
+    photo_index: int
+    status: PhotoReviewStatusCode
+    field_keys: list[str]
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -194,6 +203,17 @@ class ValueEdit:
 
 
 @dataclass(frozen=True)
+class ConfirmedPhotoExam:
+    serial_no: str
+    exam_date: str
+    photo_first: str
+    values: tuple[str, ...]
+    sha256_by_name: dict[str, str]
+    prev_exam_override: str | None
+    edits: tuple[ValueEdit, ...]
+
+
+@dataclass(frozen=True)
 class ExportRow:
     photo_first: str
     serial_no: str
@@ -240,6 +260,9 @@ class Stage1Result:
         return dict(self.raw_values)
 
 
+MAX_CHUNK_WIDTH = 4096
+
+
 @dataclass(frozen=True)
 class FieldChunk:
     chunk_id: str
@@ -252,6 +275,9 @@ class FieldChunk:
     lcd_box_ltrb: tuple[float, float, float, float]
     rot_cw: RotationCW
     flat_source: str = "rect"
+    diag_png_bytes: bytes | None = None
+    blur_veto: bool = False
+    midtone_anomaly_score: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -259,6 +285,7 @@ class TileSheetBundle:
     sheet_id: str
     sheet_png_bytes: bytes
     slot_to_chunk_id: tuple[tuple[str, str], ...]
+    blur_veto_slots: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -289,6 +316,7 @@ class ChunkReviewItem:
     convert: ConvertMode = "number"
     export_csv: bool = True
     export_order: int = 0
+    priority_score: float = 0.0
 
 
 @dataclass(frozen=True)

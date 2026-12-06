@@ -41,6 +41,30 @@ def item(slot, decision="PASS", defect="none"):
     return {"slot": slot, "decision": decision, "defect_type": defect}
 
 
+@pytest.mark.parametrize("bad", ["R1C10", b"R1C1", None, {"R1C1"}, [1], [[]], ["R1C2"], ["r1c1"]])
+def test_veto_slots_are_validated_before_any_transport(bad):
+    good = sheet(1, "R1C1")
+    invalid = replace(sheet(2, "R1C1"), blur_veto_slots=bad)
+    def unexpected(_):
+        pytest.fail("transport ran before validation")
+    for gate in (FakeStage3QualityGate(), AdapterStage3QualityGate(unexpected)):
+        with pytest.raises(VisionError) as error:
+            gate.evaluate_sheets([good, invalid])
+        assert error.value.code == "INVALID_SLOT_LABEL"
+
+
+@pytest.mark.parametrize("sequence", [list, tuple])
+def test_fake_and_adapter_apply_same_local_veto(sequence):
+    bundle = replace(sheet(1, "R1C1", "R1C10"), blur_veto_slots=sequence(["R1C10"]))
+    clear, vetoed = (chunk for _, chunk in bundle.slot_to_chunk_id)
+    fake = FakeStage3QualityGate({vetoed: GateVerdict(vetoed, "PASS", "none", "pass")})
+    adapter = AdapterStage3QualityGate(lambda _: {"items": [item("R1C1")]})
+    assert fake.evaluate_sheets([bundle]) == adapter.evaluate_sheets([bundle]) == {
+        clear: GateVerdict(clear, "PASS", "none", "pass"),
+        vetoed: GateVerdict(vetoed, "FAIL", "blur_smear", "fail_blur_smear"),
+    }
+
+
 def test_import_isolation_and_blind_gate():
     package = Path(__file__).resolve().parents[1] / "b3_vision_ai"
     stdlib = {"collections.abc", "concurrent.futures", "dataclasses", "json", "math", "re",

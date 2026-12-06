@@ -1,14 +1,20 @@
 """Four-band color diagnostics and lossless, slot-labelled review sheets."""
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from io import BytesIO
 
 import cv2
 import numpy as np
 from PIL import Image
 
-from .contracts import CropError, FieldChunk, TileSheetBundle
-from .lcd_processor import MAX_CHUNK_WIDTH
+from .contracts import MAX_CHUNK_WIDTH, CropError, FieldChunk, TileSheetBundle
+
+
+# Index by ink strength; numeric maxima must be taken before palette lookup.
+INK_PALETTE_BGR = np.array([(255, 255, 255), (20, 115, 255), (210, 35, 185), (65, 25, 15)], dtype=np.uint8)
+# The diameter of a +/-1 LSB RGB noise cube bounds its projection onto any unit PC.
+_NOISE_SPAN = 2 * np.sqrt(3) / 255 + 1e-6
 
 
 def color_svd_diag_bgr(bgr: np.ndarray) -> np.ndarray:
@@ -16,15 +22,66 @@ def color_svd_diag_bgr(bgr: np.ndarray) -> np.ndarray:
     if not (isinstance(bgr, np.ndarray) and bgr.ndim == 3
             and bgr.shape[0] > 0 and bgr.shape[1] > 0 and bgr.shape[2] == 3):
         raise CropError("INVALID_IMAGE", "Expected non-empty HxWx3 RGB array")
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-    h, w, _ = rgb.shape
-    x_mat = rgb.reshape(-1, 3)
+    return _patch_projection(bgr).colors()
+
+
+@dataclass(frozen=True)
+class InkProjection:
+    # Nonnegative distance along PC1. NaN denotes an unobservable sample.
+    u: np.ndarray
+    p99: float
+
+    def normalized(self):
+        return np.clip(self.u / self.p99, 0.0, 1.0)
+
+    def grades(self):
+        a = self.normalized()
+        grades = np.zeros(a.shape, dtype=np.uint8)
+        for level, threshold in enumerate((0.18, 0.58, 0.78), start=1):
+            grades[a >= threshold] = level
+        return grades
+
+    def colors(self):
+        colors = INK_PALETTE_BGR[self.grades()]
+        y, x = np.nonzero(np.isnan(self.u))
+        colors[y, x] = 0
+        yellow = (x + y) % 6 < 3
+        colors[y[yellow], x[yellow]] = (0, 215, 255)
+        return colors
+
+
+def _glare_mask(pixels_bgr):
+    saturated = np.min(pixels_bgr, axis=1) >= 245
+    if saturated.any():
+        b, g, r = (pixels_bgr.astype(np.int32) >> 3).T
+        bins = (r << 10) | (g << 5) | b
+        counts = np.bincount(bins)
+        mode = counts.argmax()
+        if 2 * np.count_nonzero(saturated & (bins == mode)) >= counts[mode]:
+            saturated.fill(False)
+    return saturated
+
+
+def _ink_projection(pixels_bgr, keep_sparse):
+    glare = _glare_mask(pixels_bgr)
+    visible = pixels_bgr[~glare] if glare.any() else pixels_bgr
+    x_mat = visible[:, ::-1].astype(np.float32) / 255.0
     xc = x_mat - x_mat.mean(axis=0, keepdims=True)
     _, _, vt = np.linalg.svd(xc, full_matrices=False)
-    t = (xc @ vt[0]).reshape(h, w)
+    t = xc @ vt[0]
     q1, q99 = np.percentile(t, [1, 99])
-    if q99 - q1 < 1e-6:
-        a_map = np.zeros((h, w), dtype=np.float32)
+    if q99 - q1 <= _NOISE_SPAN:
+        u = np.zeros(len(t), dtype=np.float32)
+        denom = 1.0
+        if keep_sparse:
+            # The percentiles describe only the background. Use the farther
+            # tail for polarity and scale, and suppress its background noise.
+            delta = t - np.median(t)
+            extreme = delta[np.argmax(np.abs(delta))]
+            if abs(extreme) > _NOISE_SPAN:
+                ink = delta * np.sign(extreme)
+                u = np.where(ink > _NOISE_SPAN, ink, 0.0)
+                denom = float(abs(extreme))
     else:
         tc = np.clip(t, q1, q99)
         hist, edges = np.histogram(tc, bins=48)
@@ -33,14 +90,99 @@ def color_svd_diag_bgr(bgr: np.ndarray) -> np.ndarray:
         sign = 1.0 if (q99 - bg_mode) >= (bg_mode - q1) else -1.0
         u = np.maximum(0.0, sign * (t - bg_mode))
         denom = max(float(np.percentile(u, 99)), 1e-6)
-        a_map = np.clip(u / denom, 0.0, 1.0)
+    if glare.any():
+        full = np.full(len(glare), np.nan, dtype=u.dtype)
+        full[~glare] = u
+        u = full
+    return InkProjection(u, denom)
 
-    diag = np.full(bgr.shape, 255, dtype=np.uint8)
-    # OpenCV channel order for orange, violet, and dark navy.
-    diag[a_map >= 0.18] = (20, 115, 255)
-    diag[a_map >= 0.58] = (210, 35, 185)
-    diag[a_map >= 0.78] = (65, 25, 15)
-    return diag
+
+def ink_grades(pixels_bgr: np.ndarray, *, keep_sparse: bool, continuous: bool = False):
+    """Return four bands, or retain the underlying projection for geometric alignment."""
+    projection = _ink_projection(pixels_bgr, keep_sparse)
+    return projection if continuous else projection.grades()
+
+
+def _patch_projection(patch):
+    projection = _ink_projection(patch.reshape(-1, 3), keep_sparse=False)
+    return InkProjection(projection.u.reshape(patch.shape[:2]), projection.p99)
+
+
+def _edge_widths(lines, blocked):
+    """Measure each monotone transition once, at its strongest gradient."""
+    if min(lines.shape) < 2:
+        return
+    slopes = np.diff(lines, axis=1)
+    ink_edge = np.maximum(lines[:, :-1], lines[:, 1:]) >= 0.18
+    adjacent = np.array([[1, 1, 1], [0, 0, 0], [1, 1, 1]], np.uint8)
+    for polarity in (1, -1):
+        directed = slopes * polarity
+        # Quantization and nearest-neighbor alignment can repeat samples
+        # inside an edge. Only the flat tails outside the transition are trimmed.
+        ends = np.diff((directed >= 0).astype(np.int8), prepend=np.int8(0), append=np.int8(0), axis=1)
+        rows, starts = np.nonzero(ends == 1)
+        _, stops = np.nonzero(ends == -1)
+        peaks = np.zeros(slopes.shape, np.uint8)
+        eligible = np.where(ink_edge, directed, 0)
+        candidates = []
+        for row, start, stop in zip(rows, starts, stops):
+            changes = np.flatnonzero(directed[row, start:stop] > 0)
+            if not changes.size:
+                continue
+            stop = start + changes[-1] + 1
+            start += changes[0]
+            if blocked[row, start:stop + 1].any():
+                continue
+            peak = start + eligible[row, start:stop].argmax()
+            if ink_edge[row, peak]:
+                peaks[row, peak] = 1
+                candidates.append((row, peak, start, stop))
+        supported = cv2.dilate(peaks, adjacent, borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        for row, peak, start, stop in candidates:
+            if not supported[row, peak]:
+                continue
+            if stop - start == 1:
+                yield 0.0, 0.8
+                continue
+            # The normalized line-spread function gives the spatial variance.
+            # Interpolate 10% and 90% on the monotone edge-spread function.
+            mass = slopes[row, start:stop].astype(np.float64) * polarity
+            mass /= mass.sum()
+            positions = np.arange(len(mass))
+            centroid = mass @ positions
+            variance = mass @ (positions - centroid) ** 2
+            cumulative = np.r_[0.0, np.cumsum(mass)]
+            lo, hi = np.interp((0.1, 0.9), cumulative, np.arange(len(cumulative)))
+            yield np.sqrt(variance), hi - lo
+
+
+def blur_veto(u):
+    h, w = u.shape
+    center = np.s_[h // 4:(3 * h) // 4, w // 4:(3 * w) // 4]
+    blocked = cv2.dilate(np.isnan(u).astype(np.uint8), np.ones((3, 3), np.uint8))[center]
+    core = u[center]
+    widths = list(_edge_widths(core, blocked))
+    widths.extend(_edge_widths(core.T, blocked.T))
+    if len(widths) < 12:
+        return False
+    sigma, width = np.median(widths, axis=0)
+    return bool(sigma >= 1.65 or width >= 4.2)
+
+
+def midtone_anomaly_score(projection):
+    # The central numeric row spans the field width. Omit top/bottom labels.
+    h = projection.u.shape[0]
+    row = projection.normalized()[h // 4:(3 * h) // 4]
+    spreads = []
+    for count in (4, 5, 6):
+        fractions = []
+        for segment in np.array_split(row, count, axis=1):
+            observed = np.count_nonzero(np.isfinite(segment))
+            if observed:
+                midtones = np.count_nonzero((0.20 <= segment) & (segment <= 0.70))
+                fractions.append(midtones / observed)
+        spreads.append(max(fractions) - np.median(fractions) if fractions else 0.0)
+    return float(np.median(spreads))
 
 
 def _decode_chunk(data: bytes, *, max_width: int | None = None) -> np.ndarray:
@@ -62,7 +204,8 @@ def _png(bgr: np.ndarray) -> bytes:
 
 
 def render_color_svd_diag_png(chunk_png_bytes: bytes) -> bytes:
-    return _png(color_svd_diag_bgr(_decode_chunk(chunk_png_bytes)))
+    """Legacy chunk renderer, using the sheet's 88px display grid."""
+    return _png(color_svd_diag_bgr(_patch(chunk_png_bytes)))
 
 
 _PATCH_H = 88
@@ -87,7 +230,24 @@ def _patch(data):
     return cv2.resize(bgr, (target_w, _PATCH_H), interpolation=interpolation)
 
 
-def _draw_cell(cell, patch, label):
+def _sheet_diagnostic(chunk, patch):
+    if chunk.diag_png_bytes is None:
+        projection = _patch_projection(patch)
+        return projection.colors(), chunk.blur_veto or blur_veto(projection.u)
+    data = chunk.diag_png_bytes
+    try:
+        if not isinstance(data, bytes) or not data.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82"):
+            raise ValueError("Incomplete diagnostic PNG")
+        with Image.open(BytesIO(data)) as image:
+            if image.format != "PNG" or image.mode != "RGB" or image.size != patch.shape[1::-1]:
+                raise ValueError("Expected an RGB diagnostic PNG matching the display crop")
+            image.verify()
+        return _decode_chunk(data, max_width=MAX_CHUNK_WIDTH), chunk.blur_veto
+    except (CropError, OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise CropError("INVALID_DIAGNOSTIC", "Invalid or mismatched field diagnostic PNG.") from exc
+
+
+def _draw_cell(cell, patch, diagnostic, label):
     cell[:] = 0
     cell[1:-1, 1:-1] = 255
     interior = cell[2:-2, 2:-2]
@@ -105,13 +265,21 @@ def _draw_cell(cell, patch, label):
     x = (cell.shape[1] - patch.shape[1]) // 2
     strip = cell[2:-2, x:x + patch.shape[1]]
     strip[_HEADER_H:_HEADER_H + _PATCH_H] = patch
-    strip[_HEADER_H + _PATCH_H + _GAP:] = color_svd_diag_bgr(patch)
+    strip[_HEADER_H + _PATCH_H + _GAP:] = diagnostic
 
 
 def _sheet_batches(chunks, max_slots, cols):
     max_rows = (max_slots + cols - 1) // cols
     for start in range(0, len(chunks), max_slots):
-        batch = [(chunk, _patch(chunk.chunk_png_bytes)) for chunk in chunks[start:start + max_slots]]
+        batch = []
+        for chunk in chunks[start:start + max_slots]:
+            if chunk.diag_png_bytes is None:
+                patch = _patch(chunk.chunk_png_bytes)
+            else:
+                patch = _decode_chunk(chunk.chunk_png_bytes, max_width=MAX_CHUNK_WIDTH)
+                if patch.shape[0] != _PATCH_H:
+                    raise CropError("INVALID_DIAGNOSTIC", "A prepared diagnostic requires an 88px color crop.")
+            batch.append((chunk, patch))
         widest = max(patch.shape[1] for _, patch in batch)
         column_width = widest + 2 * _CELL_SIDE_MARGIN + _WALL
         fitting_cols = max(1, (MAX_CHUNK_WIDTH - _WALL) // column_width)
@@ -138,12 +306,17 @@ def compose_e1_tile_sheets(
         sheet_h = _WALL + n_rows * (_CELL_H + _WALL)
         sheet = np.full((sheet_h, sheet_w, 3), _SLATE, dtype=np.uint8)
         pairs = []
+        veto_slots = []
         for i, (chunk, patch) in enumerate(batch):
             r, c = divmod(i, n_cols)
             label = f"R{r + 1}C{c + 1}"
             x = wall_x + c * (cell_w + wall_x)
             y = _WALL + r * (_CELL_H + _WALL)
-            _draw_cell(sheet[y:y + _CELL_H, x:x + cell_w], patch, label)
+            diagnostic, veto = _sheet_diagnostic(chunk, patch)
+            _draw_cell(sheet[y:y + _CELL_H, x:x + cell_w], patch, diagnostic, label)
+            if veto:
+                veto_slots.append(label)
             pairs.append((label, chunk.chunk_id))
-        sheets.append(TileSheetBundle(f"e1_sheet_{len(sheets) + 1:02d}", _png(sheet), tuple(pairs)))
+        sheets.append(TileSheetBundle(f"e1_sheet_{len(sheets) + 1:02d}", _png(sheet), tuple(pairs),
+                                      blur_veto_slots=tuple(veto_slots)))
     return tuple(sheets)

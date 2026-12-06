@@ -40,6 +40,53 @@ def repo():
         yield repository
 
 
+def test_superseded_evidence_without_draft_is_atomic_and_idempotent(repo):
+    prior = replace(CHUNK, final_value="5", chunk_png_bytes=b"prior crop")
+    with pytest.raises(DatabaseError) as invalid:
+        finalize(repo, superseded_reviews=(prior, replace(CHUNK, review_action="auto_confirmed")))
+    assert invalid.value.code == "INVALID_REVIEW_HISTORY"
+    assert not repo.list_lcd_exam_summaries()
+    assert not repo.list_human_corrections()
+    log, _, _ = finalize(repo, superseded_reviews=(prior,))
+    assert finalize(repo, superseded_reviews=(prior,))[0] == log
+    row, = repo.list_superseded_reviews(log)
+    assert row["final_value"] == "5" and row["review_source"] == "human_edited"
+    assert repo.get_superseded_crop(row["id"]) == b"prior crop"
+
+
+@pytest.mark.parametrize("bad_id", [True, False, 0, -1, 1 << 63, -(1 << 63) - 1])
+def test_superseded_queries_reject_invalid_ids(repo, bad_id):
+    log, _, _ = finalize(repo, superseded_reviews=(CHUNK,))
+    assert log == repo.list_superseded_reviews(log)[0]["id"] == 1
+    assert repo.list_superseded_reviews(bad_id) == []
+    assert repo.get_superseded_crop(bad_id) is None
+
+
+def test_rename_rolls_back_device_if_draft_update_fails(repo):
+    repo.ensure_device(SERIAL)
+    repo.save_lcd_draft(SERIAL, "draft", 0, json.dumps(dict(serial_no=SERIAL, review_mode="manual")), {})
+    repo._db.execute("""CREATE TRIGGER reject_rename BEFORE UPDATE ON lcd_drafts
+                        BEGIN SELECT RAISE(ABORT, 'draft update failed'); END""")
+    with pytest.raises(DatabaseError) as error:
+        repo.update_serial(SERIAL, OTHER)
+    assert error.value.code == "DB_ERROR"
+    assert repo.get_device_id(SERIAL) is not None and repo.get_device_id(OTHER) is None
+    assert repo.load_lcd_draft(SERIAL, "draft") is not None
+
+
+def test_recreating_discarded_uuid_rejects_writes_from_old_window(repo):
+    payload = json.dumps(dict(review_mode="manual"))
+    old = repo.save_lcd_draft(SERIAL, "reused", 0, payload, {})
+    assert repo.delete_lcd_draft("reused")
+    assert not repo.delete_lcd_draft("reused")
+    fresh = repo.save_lcd_draft(SERIAL, "reused", 0, payload, {})
+    assert fresh > old
+    with pytest.raises(DatabaseError) as stale:
+        repo.save_lcd_draft(SERIAL, "reused", old, payload, {})
+    assert stale.value.code == "DRAFT_CONFLICT"
+    assert repo.load_lcd_draft(SERIAL, "reused") == (fresh, payload, {})
+
+
 def test_migrate_populated_legacy_database(tmp_path):
     path = tmp_path / "synthetic-legacy.sqlite"
     db = sqlite3.connect(path)
@@ -241,6 +288,7 @@ def test_finalize_audit_retry_export_and_metadata(tmp_path):
             metadata = repo.list_exam_chunks_metadata(exam_id)
             assert len(metadata) == 5
             assert metadata[0] == {
+            "review_source": "human_edited",
                 "id": metadata[0]["id"], "photo_index": 0, "template_key": CHUNK.template_key,
                 "template_revision": 1, "field_key": FIELD.field_key, "gate_verdict": CHUNK.gate_verdict,
                 "ai_raw_value": "8", "final_value": "3", "review_action": "edited", "exclude_reason": "",

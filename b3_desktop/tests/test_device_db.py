@@ -96,7 +96,7 @@ def _device(serial="SN-2024-0101", model="SAMPLE-X", approval="제TEST-5호"):
 def test_ast_contract_isolation_and_stdlib_only():
     package = Path(__file__).resolve().parents[1] / "b3_device_db"
     stdlib = {"sqlite3", "json", "re", "zipfile", "xml.etree.ElementTree", "datetime", "difflib",
-              "pathlib", "typing", "dataclasses"}
+              "pathlib", "typing", "dataclasses", "hashlib", "threading"}
     contracts = {"ApprovalCatalogEntry", "B3Error", "DEFAULT_GENERIC_SPEC", "DeviceCategory",
                  "DeviceRecord", "ExamTarget", "ModelSpec", "ScreenRule", "SpecMode", "ValueEdit",
                  "ChunkReviewItem", "GateVerdictCode", "HumanCorrectionRecord", "LcdExamSummaryRow",

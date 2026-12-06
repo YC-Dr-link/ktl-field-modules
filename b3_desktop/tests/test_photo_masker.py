@@ -17,6 +17,16 @@ def _sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def test_reselecting_photos_preserves_indexed_names_and_hashes(make_photo):
+    early = make_photo("20260609_090000.jpg")
+    late = make_photo("20260609_100000.jpg", size=(510, 320))
+    expected = [(p.name, _sha(p)) for p in (early, late)]
+    for selection in ((late, early), (early, late)):
+        batch = mask_photos(selection)
+        assert list(batch.sha256_by_name.items()) == expected
+        assert [s.source_sha256 for s in batch.screens] == list(batch.sha256_by_name.values())
+
+
 def test_chronological_sort_and_exam_date(make_photo):
     late, early, middle = paths = [make_photo(name) for name in
         ("20260609_180708.jpg", "20260609_172916.jpg", "20260609_173209.jpg")]

@@ -9,6 +9,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from test_lcd_pipeline_e2e import approve_clear_fields
+
 from b3_controller import ControllerError, ExamController
 from b3_cropper.contracts import B3Error, CropError, DefectType, GateVerdictCode, LocalCrop, PageCropBundle, Stage1Result
 from b3_cropper.lcd_processor import DefaultStage2CpuProcessor
@@ -144,7 +146,7 @@ def test_stage1_provider_failure_and_out_of_range_subset_indices(repo, transport
     stage1.extract_photos.side_effect = None
     stage1.extract_photos.return_value = [Stage1Result(i, "unknown", status="unknown") for i in (0, -1, 2, True)]
     session.run_pipeline([2, 0])
-    assert session.excluded_photos == {2: "auto_non_lcd_unknown"} and session.stage1_by_photo[0].status == "failed"
+    assert not session.excluded_photos and session.stage1_by_photo[0].status == "failed"
     assert not session.in_flight_photos and not session.can_finalize()
 
 
@@ -175,7 +177,7 @@ def test_stage2_failure_is_per_photo_and_malformed_stage3_keeps_previews(repo, t
 
 def test_pending_replay_validates_photos_and_raw_review(controller, repo, photos, tmp_path, transport):
     session = controller.open_lcd_session(SERIAL, photos[:1])
-    session.confirm_all_auto()
+    approve_clear_fields(session)
     session.edit_field(0, "bam_mass", "0.81942")
     with pytest.raises(B3Error) as error:
         session.finalize_exam(photos[0] / "blocked.csv")
@@ -184,7 +186,7 @@ def test_pending_replay_validates_photos_and_raw_review(controller, repo, photos
     assert summary.values[-1] == "819" and summary.export_state == "export_pending"
     target = tmp_path / "retry.csv"
     retry = controller.open_lcd_session(SERIAL, photos[:1], session_uuid=session.session_uuid)
-    retry.confirm_all_auto()
+    approve_clear_fields(retry)
     retry.edit_field(0, "bam_mass", "0.81943")
     assert retry.can_finalize()
     with pytest.raises(DeviceDBError) as conflict:
@@ -201,7 +203,7 @@ def test_pending_replay_validates_photos_and_raw_review(controller, repo, photos
     assert unresolved.value.code == "UNCONFIRMED_VALUES" and not target.exists()
     transport.photos[1] = screen(flow="1.2", bam_mass="0.810")
     wrong.run_pipeline([0])
-    wrong.confirm_all_auto()
+    approve_clear_fields(wrong)
     wrong.edit_field(0, "bam_mass", "0.81942")
     with pytest.raises(DeviceDBError) as conflict:
         wrong.finalize_exam(target)
@@ -212,8 +214,8 @@ def test_pending_replay_validates_photos_and_raw_review(controller, repo, photos
 
 @pytest.mark.parametrize("change", ["regex", "remove_field", "delete_template"])
 def test_external_template_change_invalidates_review(controller, photos, tmp_path, change):
-    session = controller.open_lcd_session(SERIAL, photos[:1])
-    assert session.confirm_all_auto() == 2
+    session = controller.open_lcd_session(SERIAL, photos[:1], review_mode="ai_assisted")
+    assert session.confirm_all_auto() == 0
     with SQLiteDeviceRepository(tmp_path / "devices.sqlite") as other:
         if change == "delete_template":
             other.delete_serial_template(SERIAL, PANEL.template_key)
@@ -228,6 +230,10 @@ def test_external_template_change_invalidates_review(controller, photos, tmp_pat
         assert (mass.status, mass.review_action) == ("needs_check", "pending")
         session.edit_field(0, "bam_mass", "2", template_revision=1)
         assert session.can_finalize()
+        return
+    if change == "remove_field":
+        assert [item.field_key for item in session.active_items()] == ["flow"]
+        assert session.photo_review_statuses()[0]["status"] == "failed"
         return
     assert not session.active_items()
     with pytest.raises(ControllerError) as stale:
@@ -254,7 +260,7 @@ def test_template_rule_identity_and_metadata(repo):
 def test_finalize_rechecks_current_field_without_revision_bump(controller, transport, photos, tmp_path, action, change):
     if action == "force_approved":
         transport.defects["R1C2"] = "blur_smear"
-    session = controller.open_lcd_session(SERIAL, photos[:1])
+    session = controller.open_lcd_session(SERIAL, photos[:1], review_mode="ai_assisted")
     if action == "edited":
         session.edit_field(0, "bam_mass", "0.9")
     elif action == "force_approved":
@@ -276,7 +282,7 @@ def test_finalize_rechecks_current_field_without_revision_bump(controller, trans
 def test_crop_error_preserves_review_and_publishes_other_photo(controller, photos, monkeypatch):
     session = controller.open_lcd_session(SERIAL, photos[:2], auto_run=False)
     session.run_pipeline([0])
-    assert session.confirm_all_auto() == 2
+    assert approve_clear_fields(session) == 2
     before = session.active_items()
     crop = session._stage2.slice_chunks
 
@@ -290,7 +296,11 @@ def test_crop_error_preserves_review_and_publishes_other_photo(controller, photo
         session.run_pipeline()
     assert failure.value.code == "INVALID_IMAGE" and not session.in_flight_photos
     assert [item for item in session.active_items() if item.photo_index == 0] == before
-    assert session.confirm_all_auto() == 2 and session.can_finalize()
+    assert approve_clear_fields(session) == 2 and not session.can_finalize()
+    assert session.photo_review_statuses()[0]["status"] == "failed"
+    monkeypatch.setattr(session._stage2, "slice_chunks", crop)
+    session.run_pipeline([0])
+    assert session.can_finalize()
 
 
 def test_session_input_errors_preserve_review(controller, photos):
@@ -385,7 +395,7 @@ def test_stage3_defects_can_be_reviewed_and_saved(controller, repo, transport, p
         "items": [dict(slot=slot, decision="FAIL", defect_type=defect) for slot in slots(req)]
     }
     session = controller.open_lcd_session(SERIAL, photos[:1])
-    assert session.confirm_all_auto() == 0
+    assert approve_clear_fields(session) == 0
     for item in session.active_items():
         assert item.gate_verdict == expected
         session.approve_field(0, item.field_key)
@@ -407,6 +417,7 @@ def test_verdict_migration_preserves_historical_corrections_and_ids(tmp_path, mo
             pass
     # Populate without reopening through the migration entry point.
     with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE exam_chunk_readings DROP COLUMN review_source")
         db.execute("""INSERT INTO devices(serial_no, model_code, device_name, maker, approval_no, approval_date,
                       acquisition_date, created_at, updated_at) VALUES ('old', '', '', '', '', '', '', '', '')""")
         db.execute("""INSERT INTO exam_logs(device_id, exam_date, photo_first, values_json, sha256_json, created_at)
@@ -419,6 +430,7 @@ def test_verdict_migration_preserves_historical_corrections_and_ids(tmp_path, mo
     db.close()
     with SQLiteDeviceRepository(path) as migrated:
         assert migrated.get_chunk_png(5) == CHUNK.chunk_png_bytes
+        assert migrated.list_exam_chunks_metadata(1)[0]["review_source"] is None
         correction, = migrated.list_human_corrections()
         assert (correction.id, correction.chunk_reading_id, correction.gate_verdict) == (7, 5, "fail_ghost_or_blur")
         log_id, _, _ = finalize(migrated, chunks=[replace(CHUNK, gate_verdict="fail_blur_smear")])

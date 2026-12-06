@@ -89,18 +89,18 @@ def _verdict_from_item(chunk_id: str, item: object) -> GateVerdict:
     return GateVerdict(chunk_id, "FAIL", defect, _FAIL_CODES[defect])
 
 
-def _sheet_verdicts(sheet: TileSheetBundle, response: object) -> dict[str, GateVerdict]:
+def _sheet_verdicts(active: dict[str, str], response: object) -> dict[str, GateVerdict]:
     if not isinstance(response, dict) or set(response) != {"items"} or not isinstance(response["items"], list):
         raise ValueError("Expected an items array.")
 
     # A second occurrence invalidates the slot regardless of either item's decision.
     by_slot = {}
     for item in response["items"]:
-        if isinstance(item, dict) and type(item.get("slot")) is str:
+        if isinstance(item, dict) and type(item.get("slot")) is str and item["slot"] in active:
             slot = item["slot"]
             by_slot[slot] = None if slot in by_slot else item
     return {chunk: _verdict_from_item(chunk, by_slot.get(slot))
-            for slot, chunk in sheet.slot_to_chunk_id}
+            for slot, chunk in active.items()}
 
 
 def _request(config: Stage3Config, png: bytes, active_slots: Sequence[str],
@@ -112,7 +112,10 @@ def _request(config: Stage3Config, png: bytes, active_slots: Sequence[str],
         "(white <0.18, orange 0.18..0.58, violet 0.58..0.78, dark navy >=0.78)] at 1:1 scale. "
         "Judge ONLY the main central numeric/symbol row. Thin orange/violet rims on uniform "
         "dot-matrix dots or clipped edge unit/menu labels are normal (PASS). Output FAIL if ANY "
-        "main character has ghost_or_faded, blur_smear, or glare_or_cutoff. "
+        "main character has ghost_or_faded, blur_smear, or glare_or_cutoff.\n"
+        "Black-and-yellow diagonal hatching marks saturated, unobservable pixels. "
+        "FAIL for glare_or_cutoff only when hatching obscures a main digit or symbol stroke.\n"
+        "Ignore hatching on the background or peripheral labels.\n"
         "Return exactly one item per active slot, with defect_type none for PASS."
     )
     item_schema = _schema({
@@ -197,7 +200,22 @@ def _validated_image(sheet: TileSheetBundle) -> SafeImage:
         if slot in seen:
             raise VisionError("INVALID_SLOT_LABEL", "Duplicate slot label within a sheet.")
         seen.add(slot)
+    veto = sheet.blur_veto_slots
+    if (not isinstance(veto, Sequence) or isinstance(veto, (str, bytes, bytearray))
+            or any(type(slot) is not str or slot not in seen for slot in veto)):
+        raise VisionError("INVALID_SLOT_LABEL", "Blur veto slots must be a sequence of active slot labels.")
     return SafeImage(sheet.sheet_id, data, _sheet_sha256(data))
+
+
+def _local_verdicts(sheet):
+    active = {}
+    verdicts = {}
+    for slot, chunk in sheet.slot_to_chunk_id:
+        if slot in sheet.blur_veto_slots:
+            verdicts[chunk] = GateVerdict(chunk, "FAIL", "blur_smear", "fail_blur_smear")
+        else:
+            active[slot] = chunk
+    return active, verdicts
 
 
 def _invalidate_duplicate_chunks(sheets: Sequence[TileSheetBundle], results: dict[str, GateVerdict]) -> None:
@@ -220,12 +238,12 @@ class AdapterStage3QualityGate:
         self._sleep = sleep_fn
 
     def _evaluate(self, sheet: TileSheetBundle, image: SafeImage) -> dict[str, GateVerdict]:
-        slots = [slot for slot, _ in sheet.slot_to_chunk_id]
-        if not slots:
-            return {}
+        active, verdicts = _local_verdicts(sheet)
+        if not active:
+            return verdicts
 
         def send(hint: str) -> dict[str, object]:
-            request = _request(self.config, image.clean_png_bytes, slots, hint)
+            request = _request(self.config, image.clean_png_bytes, active_slots=tuple(active), hint=hint)
             executor = ThreadPoolExecutor(max_workers=1)
             try:
                 future = executor.submit(self.transport, request)
@@ -235,9 +253,10 @@ class AdapterStage3QualityGate:
 
         try:
             call = _ReadCall(image, self.policy, self._sleep)
-            return call.read(send, lambda response: _sheet_verdicts(sheet, response))
+            verdicts.update(call.read(send, lambda response: _sheet_verdicts(active, response)))
         except Exception:
-            return {chunk: _unverified(chunk) for _, chunk in sheet.slot_to_chunk_id}
+            verdicts.update((chunk, _unverified(chunk)) for chunk in active.values())
+        return verdicts
 
     def evaluate_sheets(self, sheets: Sequence[TileSheetBundle]) -> dict[str, GateVerdict]:
         sheets = tuple(sheets)
@@ -266,9 +285,11 @@ class FakeStage3QualityGate:
             _validated_image(sheet)
         results = {}
         for sheet in sheets:
-            if sheet.sheet_id in self.errors_by_sheet:
+            active, local = _local_verdicts(sheet)
+            results.update(local)
+            if (active or not local) and sheet.sheet_id in self.errors_by_sheet:
                 raise self.errors_by_sheet[sheet.sheet_id]
-            for _, chunk in sheet.slot_to_chunk_id:
+            for chunk in active.values():
                 results[chunk] = self.verdicts_by_chunk.get(chunk, GateVerdict(chunk, "PASS", "none", "pass"))
         _invalidate_duplicate_chunks(sheets, results)
         return results
