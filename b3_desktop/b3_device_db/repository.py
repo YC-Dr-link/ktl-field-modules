@@ -147,7 +147,9 @@ _LCD_SCHEMA = (
         legacy_id INTEGER NOT NULL REFERENCES devices(id), day TEXT NOT NULL, PRIMARY KEY(legacy_id,day))""",
     """INSERT OR IGNORE INTO field_registered_dates
        SELECT f.id,f.day FROM (SELECT id,first_exam_date AS day FROM devices UNION SELECT id,last_exam_date FROM devices) f
-       WHERE f.day IS NOT NULL AND NOT EXISTS(SELECT 1 FROM exam_logs e WHERE e.device_id=f.id AND e.exam_date=f.day)""",
+       WHERE f.day IS NOT NULL AND NOT EXISTS(SELECT 1 FROM exam_logs e WHERE e.device_id=f.id AND e.exam_date=f.day)
+       AND NOT EXISTS(SELECT 1 FROM catalog_meta WHERE key='field_registered_dates_seeded')""",
+    "INSERT OR IGNORE INTO catalog_meta(key,value) VALUES('field_registered_dates_seeded','1')",
     """CREATE VIEW IF NOT EXISTS field_all_date_sources AS
        SELECT * FROM field_date_sources WHERE source!='legacy_device'
        UNION ALL SELECT f.id,r.day,'legacy_device',r.legacy_id,NULL FROM field_registered_dates r
@@ -773,18 +775,32 @@ class SQLiteDeviceRepository:
                 log = self._db.execute("SELECT * FROM exam_logs WHERE id=?", (link[0],)).fetchone()
                 original_export = json.loads(log["export_snapshot_json"] or "{}")
                 effective = dict(results, b3_exam_log_id=link[0])
-                prior_output = (self.inspection_version(visit_id)["snapshot"]["results"] if latest else {})
+                prior_snapshot = self.inspection_version(visit_id)["snapshot"] if latest else {}
+                prior_output = prior_snapshot.get("results", {})
+                # A first confirmation cannot inherit a tentative UI row over the linked B3 output.
+                if (prior_output.get("b3_exam_log_id") != link[0]
+                        or (latest and latest["state"] == "draft" and state == "confirmed")):
+                    prior_output = {}
                 effective.setdefault("photo_first", prior_output.get("photo_first", log["photo_first"]))
                 effective.setdefault("values", prior_output.get("values", json.loads(log["values_json"])))
                 payload["results"] = effective
-                payload["export_previous_override"] = original_export.get("export_last_exam_date_override")
+                payload["export_basis_version"] = 1
+                if not {"serial_no","approval_no","maker"} <= (original_export.get("record") or {}).keys() or "prev_last_exam_date" not in original_export:
+                    payload["export_unavailable"] = "missing_original_output"
+                else:
+                    original_previous = _export_previous_date(original_export, None)
+                    if "previous_override" not in effective and "previous_override" in prior_output:
+                        effective["previous_override"] = prior_output["previous_override"]
+                    payload["export_previous_override"] = original_previous or ""
+            if "previous_override" in payload["results"]:
+                payload["export_previous_override"] = _valid_utf8_str(payload["results"]["previous_override"])
             # Freeze export master values so later OCR, corrections and sticker edits cannot change a reprint.
             legacy = self._db.execute("SELECT approval_no,maker FROM devices WHERE id=?", (owner["legacy_id"],)).fetchone()
             source = dict(legacy) if legacy else {}
             if original_export.get("record"):
                 source = original_export["record"]
                 payload["equipment"]["manufacturer_serial"] = source.get("serial_no")
-            if record_pages:
+            if record_pages and not original_export.get("record"):
                 row = self._db.execute("SELECT fields_json FROM field_record_pages WHERE id=?", (record_pages[-1],)).fetchone()
                 source = json.loads(row[0])
             payload["equipment"].update({key: source.get(key, "") for key in ("approval_no", "maker")})
@@ -794,7 +810,7 @@ class SQLiteDeviceRepository:
                              (visit_id, version, state, exam_date, _json(payload), request_key, fingerprint))
             return self.inspection_version(visit_id, version)
 
-    @_db_operation
+    @_read_snapshot
     def equipment_inspections(self, equipment_id: int) -> list[dict]:
         owner = self.equipment_detail(equipment_id)
         return [dict(r) for r in self._db.execute("""SELECT v.visit_id,v.version,v.state,v.exam_date,
@@ -806,7 +822,7 @@ class SQLiteDeviceRepository:
                 USING(visit_id) WHERE k.exam_log_id=e.id AND latest.state='confirmed')
             ORDER BY exam_date DESC,visit_id""", (owner["equipment_id"], owner["legacy_id"]))]
 
-    @_db_operation
+    @_read_snapshot
     def previous_inspection(self, equipment_id: int, exam_date: str | None, *, exclude_visit: str = "",
                             exclude_b3_exam_log_id: int | None = None) -> dict:
         equipment_id = self._canonical_equipment_id(equipment_id)
@@ -1088,11 +1104,11 @@ class SQLiteDeviceRepository:
         owner = self._db.execute("SELECT id FROM field_equipment WHERE legacy_id=?", (row["id"],)).fetchone()
         if owner is None:
             return record
-        latest = self._db.execute("""SELECT max(day) FROM field_all_date_sources WHERE equipment_id=?
-                                  AND (? IS NULL OR day<?)""", (owner[0], exam_date, exam_date)).fetchone()[0]
-        return replace(record, last_exam_date=latest)
+        earliest,latest = self._db.execute("""SELECT min(day),max(day) FROM field_all_date_sources WHERE equipment_id=?
+                                  AND (? IS NULL OR day<?)""", (owner[0], exam_date, exam_date)).fetchone()
+        return replace(record, first_exam_date=earliest, last_exam_date=latest)
 
-    @_db_operation
+    @_read_snapshot
     def get_by_serial(self, serial_no: str) -> DeviceRecord | None:
         return self._device_by_serial(serial_no.strip())
 
@@ -1213,7 +1229,7 @@ class SQLiteDeviceRepository:
             return _category(number, record.device_name)
         return categories.pop() if len(categories) == 1 else "generic"
 
-    @_db_operation
+    @_read_snapshot
     def lookup_for_exam(self, serial_no: str) -> tuple[DeviceRecord | None, ModelSpec]:
         record = self._device_by_serial(serial_no.strip())
         if record is None:
@@ -1261,7 +1277,7 @@ class SQLiteDeviceRepository:
             discovery_spec = ModelSpec("GENERIC_DEFAULT", category, (ScreenRule("generic_main", label, "number"),))
         return ExamTarget(clean_serial, record, discovery_spec, registered, "open_discovery", (), category)
 
-    @_db_operation
+    @_read_snapshot
     def search(self, query: str) -> list[DeviceRecord]:
         query = query.strip()
         if not query:
@@ -1305,8 +1321,11 @@ class SQLiteDeviceRepository:
             prior = self._device_row(data["serial_no"])
             if prior is not None and prior["is_registered"] and not overwrite_existing:
                 return _record(prior), False
-            prior_dates = (prior["first_exam_date"], prior["last_exam_date"]) if prior else ()
-            dates = [day for d in (*past_dates, record.first_exam_date, record.last_exam_date, *prior_dates)
+            known = self._record_for_exam(prior, None) if prior else None
+            prior_dates = (known.first_exam_date, known.last_exam_date) if known else ()
+            echoed = set(prior_dates) | ({prior["first_exam_date"], prior["last_exam_date"]} if prior else set())
+            offered = [day for day in (record.first_exam_date,record.last_exam_date) if day not in echoed]
+            dates = [day for d in (*past_dates, *offered, *prior_dates)
                      if isinstance(d, str) and (day := _date_text(d, strict=True))]
             data.update(first_exam_date=min(dates, default=None), last_exam_date=max(dates, default=None), now=_now())
             self._db.execute("""
@@ -1321,11 +1340,11 @@ class SQLiteDeviceRepository:
                     updated_at=excluded.updated_at, is_registered=1
             """, data)
             saved = self._db.execute("SELECT * FROM devices WHERE serial_no=?", (data["serial_no"],)).fetchone()
-            observed = {d for value in (*past_dates,record.first_exam_date,record.last_exam_date)
+            observed = {d for value in (*past_dates,*offered)
                         if isinstance(value,str) and (d := _date_text(value, strict=True))}
             self._db.executemany("INSERT OR IGNORE INTO field_registered_dates VALUES(?,?)",
                                  ((saved["id"],d) for d in observed))
-            return _record(saved)
+            return self._record_for_exam(saved,None)
 
     @_db_operation
     def update_serial(self, old_serial: str, new_serial: str) -> None:
@@ -1397,20 +1416,26 @@ class SQLiteDeviceRepository:
             self._db.execute("BEGIN IMMEDIATE")
             self._insert_exam(serial_no, exam_date, photo_first, values, sha256_by_name, edits)
 
-    def _insert_exam(self, serial_no, exam_date, photo_first, values, sha256_by_name, edits):
+    def _insert_exam(self, serial_no, exam_date, photo_first, values, sha256_by_name, edits,
+                     *, previous_record=None, previous_override=None):
         day = _date_text(exam_date, strict=True) if isinstance(exam_date, str) else ""
         if not (_nonblank(serial_no) and day and isinstance(photo_first, str)
                 and isinstance(values, list) and all(isinstance(v, str) for v in values) and _string_map(sha256_by_name)):
             raise DatabaseError("INVALID_RECORD", "잘못된 검사 기록")
-        row = self._db.execute("SELECT id FROM devices WHERE serial_no=?", (serial_no.strip(),)).fetchone()
+        row = self._device_row(serial_no.strip())
         if row is None:
             raise DatabaseError("DEVICE_NOT_FOUND", "기기를 찾을 수 없음")
         now = _now()
+        master = previous_record or self._record_for_exam(row, day)
+        snapshot = {"record": asdict(master), "prev_last_exam_date": master.last_exam_date,
+                    "export_last_exam_date_override": previous_override, "formatted_values": values,
+                    "photo_first": photo_first, "exam_date": day}
         self._db.execute("""
-            INSERT INTO exam_logs(device_id, exam_date, photo_first, values_json, sha256_json, edits_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO exam_logs(device_id, exam_date, photo_first, values_json, sha256_json, edits_json,
+                                  created_at, export_snapshot_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """, (row["id"], day, photo_first, _json(values), _json(sha256_by_name),
-              _json([asdict(edit) for edit in edits]), now))
+              _json([asdict(edit) for edit in edits]), now, _json(snapshot)))
         self._update_exam_dates(row["id"], day, now)
 
     def _photo_batch_records(self, exams, retry_key):
@@ -1430,7 +1455,8 @@ class SQLiteDeviceRepository:
         for exam, record in zip(exams, records):
             if record is not None:
                 self._insert_exam(exam.serial_no, exam.exam_date, exam.photo_first, list(exam.values),
-                                  exam.sha256_by_name, exam.edits)
+                                  exam.sha256_by_name, exam.edits, previous_record=record,
+                                  previous_override=exam.prev_exam_override)
         if retry_key is not None:
             snapshot = _json([asdict(record) if record is not None else None for record in records])
             self._db.execute("INSERT INTO photo_export_batches(retry_key, request_sha256, records_json) "

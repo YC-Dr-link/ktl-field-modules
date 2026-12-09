@@ -628,9 +628,10 @@ class ExamController:
             if (visit["state"] != "confirmed" or not isinstance(values, list) or not values
                     or not all(isinstance(v, str) and v.strip() for v in values)
                     or not isinstance(first, str) or not first.strip() or "maker" not in equipment
-                    or "approval_no" not in equipment):
+                    or "approval_no" not in equipment or snapshot.get("export_unavailable")
+                    or (results.get("b3_exam_log_id") is not None and snapshot.get("export_basis_version") != 1)):
                 raise ControllerError("MISSING_EXPORT_SNAPSHOT", "The selected version lacks a confirmed output row")
-            serial = equipment.get("manufacturer_serial") or equipment.get("sticker") or ""
+            serial = equipment.get("manufacturer_serial") or ""
             record = DeviceRecord(serial, equipment["model"], equipment["name"], equipment.get("maker", ""),
                                   equipment.get("approval_no", ""), "", "")
             override = snapshot.get("export_previous_override")
