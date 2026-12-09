@@ -60,3 +60,25 @@ def test_serial_and_sticker_are_independent(tmp_path):
     with SQLiteDeviceRepository(path) as repo:
         assert repo.find_equipment("TAG-B")["equipment_id"] == device_id
         assert repo.find_equipment("TAG-B")["manufacturer_serial"] == "SER-A"
+
+
+def test_controller_rejects_stale_manufacturer_edit_and_link_after_aba(tmp_path):
+    from b3_controller import ExamController
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        ctl=ExamController(repo=repo,cropper=None,ocr=None,masker=None,vision=None,exporter=None)
+        target=ctl.create_equipment("TAG")
+        repo.register_device(DeviceRecord("SER","M","N","","","",""),[])
+        source,=ctl.search_equipment("SER")
+        eid,rev=source["equipment_id"],source["identity_revision"]
+        ctl.update_serial("SER","SER-NEW",equipment_id=eid,expected_revision=rev)
+        ctl.update_serial("SER-NEW","SER")
+        assert ctl.equipment_detail(eid)["identity_revision"]==rev+2
+        with pytest.raises(DatabaseError) as stale:
+            ctl.update_serial("SER","WRONG",equipment_id=eid,expected_revision=rev)
+        assert stale.value.code=="STALE_EQUIPMENT"
+        opts=dict(expected_serial="SER",expected_sticker="TAG",expected_revision=target["identity_revision"])
+        with pytest.raises(DatabaseError) as stale:
+            ctl.link_b3_equipment(target["equipment_id"],eid,**opts,expected_b3_revision=rev)
+        assert stale.value.code=="STALE_EQUIPMENT"
+        merged=ctl.link_b3_equipment(target["equipment_id"],eid,**opts,expected_b3_revision=rev+2)
+        assert ctl.find_equipment("TAG")==merged
