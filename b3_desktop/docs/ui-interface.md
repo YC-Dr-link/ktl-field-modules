@@ -254,3 +254,7 @@ not_record, needs_serial, needs_check, new_candidate, existing_candidate, alread
 이전 스캔과 구분해 보존합니다. `repo.equipment_record_pages(equipment_id)`는 등록된 쪽의 파일 해시,
 페이지 인덱스, 검수된 필드·날짜를 반환합니다. 재시도 때는 같은 내용의 파일을 사용합니다.
 
+같은 파일·쪽에 이전과 다른 확인 날짜나 필드를 제출하면 PAGE_REVISION_CONFLICT입니다.
+이전 페이지를 조회해 차이를 보여주세요. 최초 승인값은 보존합니다. 검색에는 확인한 기록부의
+제조번호도 포함됩니다. link_b3_equipment 확인 시 양쪽 장비의 기록부를 대표 장비로 함께 연결합니다.
+

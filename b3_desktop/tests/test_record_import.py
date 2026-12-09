@@ -25,12 +25,31 @@ def test_reviewed_import_and_partial_retry(tmp_path):
         page = repo.confirm_record_page(first["file_sha"], 0, record, ["2024-01-01"],
                                         equipment_id=manual["equipment_id"])
         assert list(controller.preview_record_files([fake]))[0]["status"] == "already_imported"
-        assert repo.confirm_record_page(first["file_sha"], 0, record, [])["id"] == page["id"]
+        assert repo.confirm_record_page(first["file_sha"], 0, record, ["2024-01-01"])["id"] == page["id"]
+        with pytest.raises(DatabaseError) as exc:
+            repo.confirm_record_page(first["file_sha"], 0, record, [])
+        assert exc.value.code == "PAGE_REVISION_CONFLICT"
         with pytest.raises(DatabaseError, match="Confirm which"):
             repo.confirm_record_page("a"*64, 0, record, [])
         later = repo.confirm_record_page("a"*64, 0, record, ["2025-01-01"], equipment_id=manual["equipment_id"])
         assert later["id"] != page["id"] and repo.record_candidates("SER") == [manual["equipment_id"]]
         assert [r["id"] for r in repo.equipment_record_pages(manual["equipment_id"])] == [page["id"], later["id"]]
+
+
+def test_operator_links_both_record_owners_and_searches_manufacturer_serial(tmp_path):
+    rec = DeviceRecord("SER", "M", "test", "", "", "", "")
+    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+        target = repo.create_equipment("TAG")["equipment_id"]
+        repo.confirm_record_page("a"*64, 0, rec, [], equipment_id=target)
+        assert repo.search_equipment("SER")[0]["manufacturer_serial"] == "SER"
+        repo.register_device(rec, [])
+        source = next(r["equipment_id"] for r in repo.search_equipment("SER") if r["legacy_id"])
+        repo.confirm_record_page("b"*64, 1, rec, [], equipment_id=source)
+        assert set(repo.record_candidates("SER")) == {source, target}
+        repo.link_b3_equipment(target, source, expected_serial="SER", expected_sticker="TAG")
+        assert repo.record_candidates("SER") == [target]
+        assert len(repo.equipment_record_pages(source)) == len(repo.equipment_record_pages(target)) == 2
+        assert repo.confirm_record_page("b"*64, 1, rec, [], equipment_id=source)["equipment_id"] == target
 
 
 def test_new_multi_page_scan_proposes_without_writing_device(tmp_path):

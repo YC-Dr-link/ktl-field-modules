@@ -666,7 +666,7 @@ class SQLiteDeviceRepository:
 
     @_db_operation
     def equipment_record_pages(self, equipment_id: int) -> list[dict]:
-        self.equipment_detail(equipment_id)
+        equipment_id = self._canonical_equipment_id(equipment_id)
         return [dict(row) for row in self._db.execute(
             "SELECT * FROM field_record_pages WHERE equipment_id=? ORDER BY id", (equipment_id,))]
 
@@ -685,10 +685,14 @@ class SQLiteDeviceRepository:
             raise DatabaseError("INVALID_RECORD_DATE", "Expected confirmed ISO dates") from exc
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
+            if equipment_id is not None:
+                equipment_id = self._canonical_equipment_id(equipment_id)
             prior = self.imported_record_page(file_sha, page_index)
             if prior:
                 if prior["serial"] != serial or equipment_id not in (None, prior["equipment_id"]):
                     raise DatabaseError("PAGE_CONFLICT", "Page already linked to a different device")
+                if json.loads(prior["fields_json"]) != asdict(record) or json.loads(prior["dates_json"]) != dates:
+                    raise DatabaseError("PAGE_REVISION_CONFLICT", "Reviewed page contents changed; reload the saved page")
                 return prior
             if equipment_id is None:
                 if self.record_candidates(serial):
@@ -702,7 +706,9 @@ class SQLiteDeviceRepository:
             return self.imported_record_page(file_sha, page_index)
 
     def _equipment_rows(self):
-        return """SELECT f.id AS equipment_id, f.sticker, f.legacy_id, d.serial_no AS manufacturer_serial,
+        return """SELECT f.id AS equipment_id, f.sticker, f.legacy_id,
+                  coalesce(d.serial_no,(SELECT CASE WHEN count(DISTINCT p.serial)=1 THEN min(p.serial) END
+                      FROM field_record_pages p WHERE p.equipment_id=f.id)) AS manufacturer_serial,
                   coalesce(nullif(f.model,''),d.model_code,'') AS model,
                   coalesce(nullif(f.name,''),d.device_name,'') AS name,
                   d.last_exam_date AS recent_exam_date,
@@ -735,6 +741,7 @@ class SQLiteDeviceRepository:
                 raise DatabaseError("EQUIPMENT_LINK_CONFLICT", "Resolve conflicting device identities first")
             self._db.execute("UPDATE field_equipment SET legacy_id=NULL,merged_into=? WHERE id=?", (target_id, old_id))
             self._db.execute("UPDATE field_equipment SET legacy_id=? WHERE id=?", (source["legacy_id"], target_id))
+            self._db.execute("UPDATE field_record_pages SET equipment_id=? WHERE equipment_id=?", (target_id, old_id))
             return self.equipment_detail(target_id)
 
     @_db_operation
@@ -757,7 +764,9 @@ class SQLiteDeviceRepository:
         key = _valid_utf8_str(query).strip()
         rows = self._db.execute("SELECT * FROM (" + self._equipment_rows() + """)
             WHERE instr(coalesce(sticker,''),?) OR instr(coalesce(manufacturer_serial,''),?)
-               OR instr(model,?) OR instr(name,?) OR ?='' ORDER BY equipment_id""", (key,) * 5)
+               OR instr(model,?) OR instr(name,?) OR equipment_id IN
+               (SELECT p.equipment_id FROM field_record_pages p WHERE instr(p.serial,?))
+               OR ?='' ORDER BY equipment_id""", (key,) * 6)
         return [dict(row) for row in rows]
 
     @_db_operation
