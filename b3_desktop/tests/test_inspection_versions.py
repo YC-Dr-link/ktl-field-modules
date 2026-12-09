@@ -233,7 +233,7 @@ def test_metadata_before_first_revision_cannot_copy_cached_interior_exam_date(tm
         ctl.save_inspection(eid,"v",expected_version=0,request_key="correct",state="confirmed",exam_date="2024-05-10",
                             photos=["p"],record_pages=[],results={"b3_exam_log_id":log["b3_exam_log_id"]})
         assert ctl.previous_inspection(eid,"2024-05-25")["date"]=="2024-05-10"
-        ctl.confirm_device(old,["2024-05-20"])
+        assert ctl.confirm_device(old,["2024-05-20"]).maker=="New"
         assert ctl.previous_inspection(eid,"2024-05-25")["date"]=="2024-05-20"
 
 
@@ -259,3 +259,46 @@ def test_unlinked_date_only_revision_preserves_frozen_csv_but_recomputes_candida
         ctl.save_inspection(**dict(visit,expected_version=2,request_key="three",results={"previous_override":"2025-02-20"}))
         with ctl.export_inspection_versions([("v",3)],tmp_path/"corrected.csv").open(encoding="utf-8-sig",newline="") as f:
             assert next(csv.reader(f))[1:4]==["2025-02-20","No A","Maker A"]
+
+
+def test_confirmed_link_accepts_new_document_for_subsequent_reprints(tmp_path):
+    import csv
+    from dataclasses import replace
+    from b3_controller import ExamController
+    from b3_cropper.contracts import DeviceRecord
+    from b3_exporter import CsvTxtExporter
+    from test_lcd_db import finalize, SERIAL
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        ctl = ExamController(cropper=None,ocr=None,repo=repo,masker=None,vision=None,exporter=CsvTxtExporter())
+        master = DeviceRecord(SERIAL,"M","Name","Maker A","No A","","")
+        eid = ctl.confirm_device(master,[]).edit_equipment_id
+        log, _, _ = finalize(repo)
+        p1 = ctl.confirm_record_page("a"*64,0,master,[],equipment_id=eid)["id"]
+        exam = dict(equipment_id=eid,visit_id="v",expected_version=0,request_key="first",state="confirmed",
+                    exam_date="2025-03-01",photos=["p"],record_pages=[p1],results={"b3_exam_log_id":log})
+        ctl.save_inspection(**exam)
+        p2 = ctl.confirm_record_page("b"*64,0,replace(master,maker="Maker B",approval_no="No B"),[],equipment_id=eid)["id"]
+        updated = dict(exam,expected_version=1,request_key="second",record_pages=[p2],results={})
+        ctl.save_inspection(**updated)
+        ctl.save_inspection(**dict(updated,expected_version=2,request_key="third",exam_date="2025-03-03"))
+        with ctl.export_inspection_versions([("v",1),("v",2),("v",3)],tmp_path/"rows.csv").open(encoding="utf-8-sig",newline="") as f:
+            original, corrected, date_only = list(csv.reader(f))
+        assert original[2:4]==["No A","Maker A"] and corrected[2:4]==["No B","Maker B"]
+        assert original[:2]==corrected[:2] and original[4:]==corrected[4:] and corrected==date_only
+
+
+def test_fresh_registration_and_intentional_copy_preserve_only_offered_dates(tmp_path):
+    from dataclasses import replace
+    from b3_cropper.contracts import DeviceRecord
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        raw = DeviceRecord("S","M","Name","","","","")
+        repo.register_device(raw, [])
+        repo.register_device(replace(raw, first_exam_date="2020-01-01",last_exam_date="2021-01-01"), [])
+        source = repo.get_by_serial("S")
+        assert (source.first_exam_date,source.last_exam_date)==("2020-01-01","2021-01-01")
+        changed = replace(source,serial_no="T",first_exam_date="2024-01-01",last_exam_date="2024-02-01")
+        copied = repo.register_device(changed, [])
+        assert (copied.first_exam_date,copied.last_exam_date)==("2024-01-01","2024-02-01")
+        assert repo.register_device(replace(source,serial_no="U"), []).first_exam_date is None
+        explicit = repo.register_device(replace(source,serial_no="V"), ["2020-01-01"])
+        assert explicit.first_exam_date==explicit.last_exam_date=="2020-01-01"

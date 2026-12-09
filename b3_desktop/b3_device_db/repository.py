@@ -801,6 +801,9 @@ class SQLiteDeviceRepository:
             link = self._db.execute("SELECT exam_log_id FROM field_exam_links WHERE visit_id=?", (visit_id,)).fetchone()
             original_export = {}
             prior_snapshot = self.inspection_version(visit_id)["snapshot"] if latest else {}
+            continuing = latest is not None and latest["state"] == "confirmed" and (
+                not link or prior_snapshot["results"].get("b3_exam_log_id") == link[0])
+            replaced_pages = continuing and list(record_pages) != prior_snapshot["record_pages"]
             if link:
                 log = self._db.execute("SELECT * FROM exam_logs WHERE id=?", (link[0],)).fetchone()
                 original_export = json.loads(log["export_snapshot_json"] or "{}")
@@ -832,12 +835,14 @@ class SQLiteDeviceRepository:
             if original_export.get("record"):
                 source = original_export["record"]
                 payload["equipment"]["manufacturer_serial"] = source.get("serial_no")
-            if record_pages and not original_export.get("record"):
+            if record_pages and (not original_export.get("record") or replaced_pages):
                 row = self._db.execute("SELECT fields_json FROM field_record_pages WHERE id=?", (record_pages[-1],)).fetchone()
                 source = json.loads(row[0])
+                if replaced_pages:
+                    payload["equipment"].update(manufacturer_serial=source["serial_no"], model=source["model_code"],
+                                                name=source["device_name"])
             payload["equipment"].update({key: source.get(key, "") for key in ("approval_no", "maker")})
-            if (not link and latest and latest["state"] == "confirmed"
-                    and list(record_pages) == prior_snapshot["record_pages"]):
+            if continuing and not replaced_pages:
                 # Same document basis. Current directory edits must not change the confirmed CSV columns.
                 payload["equipment"] = prior_snapshot["equipment"]
                 payload["export_previous_override"] = prior_snapshot.get(
@@ -1166,7 +1171,7 @@ class SQLiteDeviceRepository:
             return record
         earliest,latest = self._db.execute("""SELECT min(day),max(day) FROM field_all_date_sources WHERE equipment_id=?
                                   AND (? IS NULL OR day<?)""", (owner[0], exam_date, exam_date)).fetchone()
-        return replace(record, first_exam_date=earliest, last_exam_date=latest)
+        return _editable_record(replace(record, first_exam_date=earliest, last_exam_date=latest))
 
     @_read_snapshot
     def get_by_serial(self, serial_no: str) -> DeviceRecord | None:
@@ -1404,9 +1409,16 @@ class SQLiteDeviceRepository:
                 return self._record_for_exam(prior,None), False
             known = self._record_for_exam(prior, None) if prior else None
             prior_dates = (known.first_exam_date, known.last_exam_date) if known else ()
-            # Only a new, independently supplied registration can introduce dates via record summaries.
-            offered = (record.first_exam_date, record.last_exam_date) if (
-                edit_id is None and (prior is None or not prior["is_registered"])) else ()
+            offered = ()
+            summary = (record.first_exam_date, record.last_exam_date)
+            if edit_id is None:
+                # Independently entered source fields may contain dates for either a new or known device.
+                offered = summary
+            elif prior is None and origin:
+                # A copy receives newly entered dates only. Do not copy a source device's date history.
+                offered = tuple(day for day, displayed in zip(summary, origin[1:], strict=True) if day != displayed)
+            elif prior is None and any(summary):
+                raise DatabaseError("STALE_EQUIPMENT", "Reload the source device before copying its dates")
             dates = [day for d in (*past_dates, *offered, *prior_dates)
                      if isinstance(d, str) and (day := _date_text(d, strict=True))]
             data.update(first_exam_date=min(dates, default=None), last_exam_date=max(dates, default=None), now=_now())
