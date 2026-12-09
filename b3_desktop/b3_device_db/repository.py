@@ -611,6 +611,8 @@ class SQLiteDeviceRepository:
                     self._db.execute(_chunk_table_sql((*_GATE_VERDICTS, *retained)))
                 for statement in _LCD_SCHEMA:
                     self._db.execute(statement)
+                if "merged_into" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_equipment)")}:
+                    self._db.execute("ALTER TABLE field_equipment ADD COLUMN merged_into INTEGER REFERENCES field_equipment(id)")
                 chunk_columns = [row['name'] for row in self._db.execute('PRAGMA table_info(exam_chunk_readings)')]
                 if 'review_source' not in chunk_columns:
                     self._db.execute("""ALTER TABLE exam_chunk_readings ADD COLUMN review_source TEXT
@@ -651,11 +653,39 @@ class SQLiteDeviceRepository:
                   coalesce(nullif(f.name,''),d.device_name,'') AS name,
                   d.last_exam_date AS recent_exam_date,
                   EXISTS(SELECT 1 FROM lcd_drafts l WHERE l.serial_no=d.serial_no) AS has_draft
-                  FROM field_equipment f LEFT JOIN devices d ON d.id=f.legacy_id"""
+                  FROM (SELECT * FROM field_equipment WHERE merged_into IS NULL) f
+                  LEFT JOIN devices d ON d.id=f.legacy_id"""
+
+    def _canonical_equipment_id(self, equipment_id):
+        row = self._db.execute("SELECT coalesce(merged_into,id) FROM field_equipment WHERE id=?",
+                               (equipment_id,)).fetchone()
+        if row is None:
+            raise DatabaseError("EQUIPMENT_NOT_FOUND", "Unknown equipment ID")
+        return row[0]
+
+    @_db_operation
+    def link_b3_equipment(self, equipment_id: int, b3_equipment_id: int, *,
+                          expected_serial: str, expected_sticker: str | None) -> dict:
+        """Manually confirm a local row and a B3-backed row refer to one physical device."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            keep = self.equipment_detail(equipment_id)
+            source = self.equipment_detail(b3_equipment_id)
+            if (keep["sticker"] != expected_sticker or not source["legacy_id"]
+                    or source["manufacturer_serial"] != expected_serial):
+                raise DatabaseError("STALE_EQUIPMENT", "Reload both equipment records before linking")
+            target_id, old_id = keep["equipment_id"], source["equipment_id"]
+            if target_id == old_id:
+                return keep
+            if keep["legacy_id"] is not None or source["sticker"] is not None:
+                raise DatabaseError("EQUIPMENT_LINK_CONFLICT", "Resolve conflicting device identities first")
+            self._db.execute("UPDATE field_equipment SET legacy_id=NULL,merged_into=? WHERE id=?", (target_id, old_id))
+            self._db.execute("UPDATE field_equipment SET legacy_id=? WHERE id=?", (source["legacy_id"], target_id))
+            return self.equipment_detail(target_id)
 
     @_db_operation
     def equipment_detail(self, equipment_id: int) -> dict:
-        row = self._db.execute(self._equipment_rows() + " WHERE f.id=?", (equipment_id,)).fetchone()
+        row = self._db.execute(self._equipment_rows() + " WHERE f.id=?", (self._canonical_equipment_id(equipment_id),)).fetchone()
         if row is None:
             raise DatabaseError("EQUIPMENT_NOT_FOUND", "Unknown equipment ID")
         return dict(row)
@@ -696,6 +726,7 @@ class SQLiteDeviceRepository:
         if not key:
             raise DatabaseError("MISSING_STICKER", "Enter the equipment sticker number")
         with self._db:
+            equipment_id = self._canonical_equipment_id(equipment_id)
             try:
                 changed = self._db.execute("UPDATE field_equipment SET sticker=? WHERE id=? AND sticker IS ?",
                                            (key, equipment_id, expected))

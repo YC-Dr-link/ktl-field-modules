@@ -4,6 +4,24 @@ from b3_cropper.contracts import DeviceRecord
 from b3_device_db.repository import DatabaseError, SQLiteDeviceRepository
 
 
+def test_explicit_link_preserves_both_handles_and_rejects_stale_confirmation(tmp_path):
+    path = tmp_path / "db"
+    with SQLiteDeviceRepository(path) as repo:
+        target = repo.create_equipment("TAG-1")["equipment_id"]
+        repo.register_device(DeviceRecord("SER-1", "MODEL", "METER", "", "", "", ""), [])
+        source = repo.search_equipment("SER-1")[0]["equipment_id"]
+        with pytest.raises(DatabaseError, match="Reload"):
+            repo.link_b3_equipment(target, source, expected_sticker="other", expected_serial="SER-1")
+        assert len(repo.search_equipment()) == 2
+        opts = dict(expected_sticker="TAG-1", expected_serial="SER-1")
+        assert repo.link_b3_equipment(target, source, **opts)["equipment_id"] == target
+        assert repo.link_b3_equipment(target, source, **opts)["manufacturer_serial"] == "SER-1"
+    with SQLiteDeviceRepository(path) as repo:
+        assert repo.equipment_detail(source) == repo.equipment_detail(target)
+        assert [r["equipment_id"] for r in repo.search_equipment()] == [target]
+        assert repo.set_equipment_sticker(source, "TAG-2", expected="TAG-1")["equipment_id"] == target
+
+
 def test_serial_and_sticker_are_independent(tmp_path):
     path = tmp_path / "db"
     with SQLiteDeviceRepository(path) as repo:
