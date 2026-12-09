@@ -80,3 +80,11 @@ def test_new_multi_page_scan_proposes_without_writing_device(tmp_path):
         assert found["record"].serial_no == DEVICE.serial_no and not repo.search_equipment()
         corrected = svc.preview_record_page(path, 1, confirmed_serial="REVIEWED")
         assert corrected["record"].serial_no == "REVIEWED"
+        iterator = svc.preview_record_files([path])
+        original = next(iterator)
+        path.write_bytes(b"replacement")
+        remaining = list(iterator)
+        assert remaining[0]["record"].serial_no == DEVICE.serial_no
+        assert remaining[0]["file_sha"] == original["file_sha"]
+        with pytest.raises(Exception, match="changed document"):
+            svc.preview_record_page(path, 1, confirmed_serial="REVIEWED", expected_sha=original["file_sha"])
