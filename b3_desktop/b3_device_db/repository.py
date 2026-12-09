@@ -678,7 +678,7 @@ class SQLiteDeviceRepository:
                                (file_sha, page_index)).fetchone()
         return dict(row) if row else None
 
-    @_db_operation
+    @_read_snapshot
     def equipment_record_pages(self, equipment_id: int) -> list[dict]:
         equipment_id = self._canonical_equipment_id(equipment_id)
         return [dict(row) for row in self._db.execute(
