@@ -82,3 +82,22 @@ def test_controller_rejects_stale_manufacturer_edit_and_link_after_aba(tmp_path)
         assert stale.value.code=="STALE_EQUIPMENT"
         merged=ctl.link_b3_equipment(target["equipment_id"],eid,**opts,expected_b3_revision=rev+2)
         assert ctl.find_equipment("TAG")==merged
+
+
+def test_loaded_device_cannot_register_renamed_or_reused_serial(tmp_path):
+    from b3_controller import ExamController
+    from dataclasses import replace
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        ctl = ExamController(repo=repo, cropper=None, ocr=None, masker=None, vision=None, exporter=None)
+        ctl.confirm_device(DeviceRecord("S","MODEL","Device","","","",""), [])
+        old, _ = ctl.prepare_session("S")
+        hit, = ctl.search_devices("S")
+        assert hit.edit_equipment_id == old.edit_equipment_id and old.edit_revision
+        ctl.update_serial("S","X",equipment_id=old.edit_equipment_id,expected_revision=old.edit_revision)
+        with pytest.raises(DatabaseError) as stale:
+            ctl.confirm_device(replace(old,maker="Old form"), [])
+        assert stale.value.code=="STALE_EQUIPMENT" and ctl.prepare_session("S")[0] is None
+        ctl.update_serial("X","S")
+        with pytest.raises(DatabaseError) as stale:
+            ctl.confirm_device(hit, [])
+        assert stale.value.code=="STALE_EQUIPMENT"

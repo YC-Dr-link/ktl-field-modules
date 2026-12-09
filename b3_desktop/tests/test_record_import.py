@@ -93,6 +93,35 @@ def test_new_multi_page_scan_proposes_without_writing_device(tmp_path):
             svc.preview_record_page(path, 1, confirmed_serial="REVIEWED", expected_sha=original["file_sha"])
 
 
+def test_record_identity_change_invalidates_link_and_preserves_original_page(tmp_path):
+    from dataclasses import replace
+    rec = DeviceRecord("X","M","meter","","","","")
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        ctl = ExamController(repo=repo,cropper=None,ocr=None,masker=None,vision=None,exporter=None)
+        target = ctl.create_equipment("TAG")
+        legacy = ctl.confirm_device(replace(rec,serial_no="S"), [])
+        eid = target["equipment_id"]
+        link = dict(expected_sticker="TAG", expected_serial="S", expected_revision=target["identity_revision"],
+                    expected_b3_revision=legacy.edit_revision)
+        page = ctl.confirm_record_page("a"*64,0,rec,[],equipment_id=eid)
+        with pytest.raises(DatabaseError) as stale:
+            ctl.link_b3_equipment(eid,legacy.edit_equipment_id,**link)
+        assert stale.value.code == "STALE_EQUIPMENT"
+        rev = ctl.equipment_detail(eid)["identity_revision"]
+        with pytest.raises(DatabaseError) as conflict:
+            ctl.link_b3_equipment(eid,legacy.edit_equipment_id,**dict(link,expected_revision=rev))
+        assert conflict.value.code == "EQUIPMENT_SERIAL_CONFLICT"
+        ctl.update_serial("X","S",equipment_id=eid,expected_revision=rev)
+        assert ctl.record_candidates("X") == [] and ctl.search_equipment("X") == []
+        assert set(ctl.record_candidates("S")) == {eid,legacy.edit_equipment_id}
+        assert ctl.confirm_record_page("a"*64,0,rec,[],equipment_id=eid) == page
+        assert ctl.equipment_record_pages(eid)[0]["serial"] == "X"
+        fresh = ctl.equipment_detail(eid)
+        assert fresh["manufacturer_serial"]=="S" and fresh["identity_revision"]==rev+1
+        merged = ctl.link_b3_equipment(eid,legacy.edit_equipment_id,**dict(link,expected_revision=rev+1))
+        assert merged["manufacturer_serial"]=="S" and ctl.record_candidates("S")==[eid]
+
+
 def test_page_lookup_overlapping_merge_observes_a_single_snapshot(tmp_path,monkeypatch):
     path=tmp_path/"db"
     rec=DeviceRecord("SER","M","name","","","","")

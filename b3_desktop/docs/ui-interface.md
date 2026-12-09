@@ -236,6 +236,16 @@ UI는 기존 ExamController(아래 ctl) 인스턴스를 공유합니다.
 를 호출합니다. 스티커 행이 대표 ID이며 이전 B3 대장 ID로도 대표 행을 열 수 있습니다.
 확인 당시의 번호가 바뀌었거나 두 행에 서로 다른 스티커 또는 B3 장비가 있으면 처리를 중단합니다.
 UI는 상세 조회의 identity_revision을 수정 요청의 expected_revision에 함께 보내야 합니다.
+기존 장비의 기기정보 편집은 prepare_session/search_devices로 받은 DeviceRecord의 edit_equipment_id와
+edit_revision을 유지한 채 confirm_device로 저장합니다. dataclasses.replace는 두 값을 보존합니다.
+편집 도중 제조번호가 변경되거나 장비가 연결되면 STALE_EQUIPMENT를 반환합니다. 두 값이 없는
+새 DeviceRecord는 새 기록부에서 직접 입력한 등록 자료로 처리합니다.
+장비 대장의 제조번호와 기록부의 최초 확정 원문은 별도로 보존합니다. 기록부로 최초 확인한
+제조번호도 장비의 identity_revision을 올립니다. 기록부로만 등록한 장비도 같은 update_serial
+호출로 현재 제조번호를 정정할 수 있으며 검색·상세·기록부 후보에 새 번호가 반영됩니다.
+다른 제조번호로 승인된 두 대장의 연결은 최신 버전에서도 EQUIPMENT_SERIAL_CONFLICT입니다.
+잘못 읽은 대장의 제조번호를 사람이 먼저 정정한 다음 연결합니다. 기존 복수 번호를 가진
+대장은 record_serial_conflict가 참이므로 원본 쪽들을 확인한 뒤 그중 하나를 old로 지정합니다.
 연결 시 상대 행의 expected_b3_revision도 전달합니다. A→B→A 뒤 늦게 도착한 요청은
 STALE_EQUIPMENT이므로 최신 행을 다시 확인합니다. 이 인자가 없는 종전 호출은 문자열 비교만 수행합니다.
 
@@ -295,7 +305,9 @@ previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후
 
 회차 CSV의 제조번호 열은 확인한 제조번호만 담습니다. 스티커만 확인했다면 빈칸입니다. B3 로그에 최초 연결·확정 시, 명시한 정정값이 없으면 미연결 초안보다 원본 출력 스냅샷의 첫 사진과 값이 우선합니다. 동결한 출력 둘째 열(대체값 또는 당시에 선택한 직전일)은 현재 계산한 직전 검사일과 별도이며 명시적 정정은 results.previous_override로 보냅니다. 낮은 수준의 record_exam 등록과 일반 사진 배치도 원본 출력 메타데이터를 보존합니다. 원래 메타데이터가 없는 구 로그는 연결·조회할 수 있지만, 당시 CSV를 재현할 근거가 없으면 MISSING_EXPORT_SNAPSHOT입니다. 장비의 최초·최근일은 정정된 출처 기준이고, 단순 기기 정보 수정은 그 날짜를 또 하나의 독립 검사로 등록하지 않습니다. 날짜를 별도로 확인한 경우 past_dates로 전달합니다.
 
-이력에 확정 버전이 있는 장비의 기기정보 재저장은 캐시된 최초·최근일을 독립 검사일로 승격하지 않습니다. 사람이 별도로 확인한 날짜는 confirm_device의 past_dates로 명시합니다. UI는 controller의 equipment_inspections, inspection_version, previous_inspection, save_inspection, export_inspection_versions를 사용합니다.
+기기정보 편집에서 화면에 표시된 최초·최근일은 과거 검사일로 추가하지 않습니다. 확정 회차가 생기기 전에도 동일합니다. 신규 등록 원문에 적힌 최초·최근일과 confirm_device의 past_dates로 직접 확인한 날짜는 보존합니다. UI는 controller의 equipment_inspections, inspection_version, previous_inspection, save_inspection, export_inspection_versions를 사용합니다.
+
+같은 기록부를 사용하는 확정 회차의 날짜 정정은 CSV의 첫 사진명·제조사·승인번호·제조번호·수치와 둘째 열을 직전 확정 버전에서 승계합니다. snapshot.previous_exam은 새 날짜 기준으로 계산한 직전일 후보이며 새 버전의 CSV 둘째 열은 기존 출력값입니다. 해당 열도 정정하려면 확인한 값을 results.previous_override에 명시합니다. 다른 기록부를 새로 선택한 정정은 새 문서의 메타데이터를 사용합니다.
 
 ## 검수 LCD 샘플 선택 수집 · #36
 
