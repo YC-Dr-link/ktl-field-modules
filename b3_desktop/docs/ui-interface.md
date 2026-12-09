@@ -265,3 +265,35 @@ equipment_inspections(id)는 최신 회차 목록, inspection_version(visit_id, 
 페이지 ID·사진 ID·결과 스냅샷입니다. 재출력에는 저장된 버전을 읽습니다. 기존 CSV 작성기는 그대로 사용합니다.
 previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후보를 반환합니다. 기준일이 비면 선택 전 상태입니다.
 
+## 검수 LCD 샘플 선택 수집 · #36
+
+`repo.set_ocr_collection(True)`로 로컬 자료 수집을 켭니다. 기본값은 꺼짐이며 기존 판독,
+검수·확정 함수나 CSV를 대체하지 않습니다. 꺼도 이전 샘플은 유지됩니다.
+
+    from b3_controller.review_samples import collect_review_sample, export_review_samples
+    from b3_cropper.svd_tile import png_size
+    sid = collect_review_sample(repo, visit_id=visit_id, version=confirmed_version,
+        photo=photo_id, screen="cal", field="mass", reader_version="reader-build-1",
+        source_size=(1200, 800), panel_box=(100, 120, 700, 440), panel_png=panel_png,
+        field_box=(100, 20, 220, 80), field_png=field_png, review_source="human_edited",
+        ocr_text="0.883", confirmed_text="0.882", output_value="882", position_reliable=True,
+        png_size=png_size)
+    rows = repo.review_samples(visit_id, confirmed_version)
+    if sid is not None:
+        export_review_samples(repo, [sid], selected_zip_path)
+
+앱 판독기는 기존 검수 저장 후 이 API를 호출합니다. photo는 해당 확정 버전 photos에 이미 있는 ID입니다.
+panel_box는 원본 사진, field_box는 넘긴 패널 PNG 기준의 정수 LTRB(우·하한 미포함)입니다.
+회전·정렬된 패널은 그 패널에 맞춘 field_box를 공급해야 합니다. 좌표를 추정해 채우지 않습니다.
+판독기 버전은 앱에서 전달하며 템플릿 버전으로 대체하지 않습니다. 정확한 자리와 사람이 본 값이
+있는 경우에만 human_approved / human_edited로 수집합니다. 부적격·꺼짐은 None입니다.
+확정·수집 사이 중단 시 같은 회차·버전·사진·화면·필드로 다시 호출합니다. 같은 데이터면 같은 ID,
+내용이 다르면 SAMPLE_CONFLICT이며 정정 회차 버전에 새로 수집합니다.
+
+B3 LCD 경로는 `collect_b3_chunk(repo, exam_log_id=..., chunk_id=..., visit_id=..., version=...,
+screen=..., reader_version=..., source_size=..., panel_box=..., field_box=..., panel_png=...,
+output_value=..., position_reliable=True, png_size=png_size)`를 사용합니다. 회차 확정 때
+`results["b3_exam_log_id"]`에 B3 확정 로그 ID를 기록합니다. 확정한 칸 PNG·OCR·최종 텍스트와
+검수 출처는 기존 DB에서 재사용합니다. 회차 photos에 원본 SHA-256을 넣고, 저장 당시의
+전체 패널은 판독 시점에 보관해 전달합니다. ZIP은 manifest.json과 images/{sha256}.png로 구성됩니다.
+UI에서 선택한 샘플만 포함하며 일반 업무 출력 형식은 그대로 유지합니다.

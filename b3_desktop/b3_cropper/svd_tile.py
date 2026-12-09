@@ -11,6 +11,17 @@ from PIL import Image
 from .contracts import MAX_CHUNK_WIDTH, CropError, FieldChunk, TileSheetBundle
 
 
+def png_size(data: bytes) -> tuple[int, int]:
+    """Verify the PNG container and decode its pixels before accepting evidence."""
+    with Image.open(BytesIO(data)) as image:
+        if image.format != "PNG":
+            raise ValueError("Supply lossless PNG crops")
+        image.verify()
+    with Image.open(BytesIO(data)) as image:
+        image.load()
+        return image.size
+
+
 # Index by ink strength; numeric maxima must be taken before palette lookup.
 INK_PALETTE_BGR = np.array([(255, 255, 255), (20, 115, 255), (210, 35, 185), (65, 25, 15)], dtype=np.uint8)
 # The diameter of a +/-1 LSB RGB noise cube bounds its projection onto any unit PC.

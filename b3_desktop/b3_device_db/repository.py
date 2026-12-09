@@ -131,6 +131,16 @@ def _chunk_table_sql(verdicts):
 
 
 _LCD_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS field_collection_setting (
+        singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled INTEGER NOT NULL CHECK(enabled IN (0,1)))""",
+    """CREATE TABLE IF NOT EXISTS field_ocr_images (sha256 TEXT PRIMARY KEY NOT NULL, png BLOB NOT NULL)""",
+    """CREATE TABLE IF NOT EXISTS field_ocr_samples (
+        id INTEGER PRIMARY KEY, visit_id TEXT NOT NULL, version INTEGER NOT NULL, photo TEXT NOT NULL,
+        screen TEXT NOT NULL, field TEXT NOT NULL, metadata TEXT NOT NULL,
+        panel_sha TEXT NOT NULL REFERENCES field_ocr_images(sha256),
+        field_sha TEXT NOT NULL REFERENCES field_ocr_images(sha256),
+        FOREIGN KEY(visit_id,version) REFERENCES field_inspection_versions(visit_id,version),
+        UNIQUE(visit_id,version,photo,screen,field))""",
     """CREATE TABLE IF NOT EXISTS field_inspections (
         visit_id TEXT PRIMARY KEY NOT NULL, equipment_id INTEGER NOT NULL REFERENCES field_equipment(id))""",
     """CREATE TABLE IF NOT EXISTS field_inspection_versions (
@@ -675,6 +685,65 @@ class SQLiteDeviceRepository:
 
     def __enter__(self):
         return self
+
+    @_db_operation
+    def lcd_exam_device_id(self, exam_log_id: int) -> int:
+        row = self._db.execute("SELECT device_id FROM exam_logs WHERE id=?", (exam_log_id,)).fetchone()
+        if not row:
+            raise DatabaseError("EXAM_NOT_FOUND", "Unknown B3 inspection")
+        return row[0]
+
+    @_db_operation
+    def set_ocr_collection(self, enabled: bool) -> None:
+        if type(enabled) is not bool:
+            raise DatabaseError("INVALID_SETTING", "Expected a Boolean")
+        with self._db:
+            self._db.execute("INSERT OR REPLACE INTO field_collection_setting VALUES(1,?)", (enabled,))
+
+    @_db_operation
+    def ocr_collection_enabled(self) -> bool:
+        row = self._db.execute("SELECT enabled FROM field_collection_setting WHERE singleton=1").fetchone()
+        return bool(row and row[0])
+
+    @_db_operation
+    def _store_review_sample(self, visit_id, version, photo, screen, field, panel_png, field_png, metadata):
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if not self.ocr_collection_enabled():
+                return None
+            visit = self.inspection_version(visit_id, version)
+            if visit["state"] != "confirmed" or photo not in visit["snapshot"]["photos"]:
+                raise DatabaseError("INVALID_SAMPLE_LINK", "Confirm this revision and link the source photo first")
+            panel_sha, field_sha = [hashlib.sha256(image).hexdigest() for image in (panel_png, field_png)]
+            encoded = json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False)
+            key = (visit_id, version, photo, screen, field)
+            prior = self._db.execute("""SELECT * FROM field_ocr_samples WHERE visit_id=? AND version=?
+                AND photo=? AND screen=? AND field=?""", key).fetchone()
+            if prior:
+                if (prior["panel_sha"], prior["field_sha"], prior["metadata"]) != (panel_sha, field_sha, encoded):
+                    raise DatabaseError("SAMPLE_CONFLICT", "Store corrections in a new inspection revision")
+                return prior["id"]
+            self._db.executemany("INSERT OR IGNORE INTO field_ocr_images VALUES(?,?)",
+                                 [(panel_sha, panel_png), (field_sha, field_png)])
+            return self._db.execute("""INSERT INTO field_ocr_samples
+                (visit_id,version,photo,screen,field,metadata,panel_sha,field_sha)
+                VALUES(?,?,?,?,?,?,?,?)""", (*key, encoded, panel_sha, field_sha)).lastrowid
+
+    @_db_operation
+    def review_samples(self, visit_id: str, version: int) -> list[dict]:
+        return [{**dict(r), "metadata": json.loads(r["metadata"])} for r in self._db.execute("""
+            SELECT s.*,i.equipment_id FROM field_ocr_samples s JOIN field_inspections i USING(visit_id)
+            WHERE visit_id=? AND version=? ORDER BY s.id""", (visit_id, version))]
+
+    @_db_operation
+    def review_sample(self, sample_id: int) -> dict:
+        row = self._db.execute("""SELECT s.*,i.equipment_id,p.png AS panel_png,f.png AS field_png
+            FROM field_ocr_samples s JOIN field_inspections i USING(visit_id)
+            JOIN field_ocr_images p ON s.panel_sha=p.sha256 JOIN field_ocr_images f ON s.field_sha=f.sha256
+            WHERE s.id=?""", (sample_id,)).fetchone()
+        if not row:
+            raise DatabaseError("SAMPLE_NOT_FOUND", "Unknown sample")
+        return {**dict(row), "metadata": json.loads(row["metadata"])}
 
     @_db_operation
     def inspection_version(self, visit_id: str, version: int | None = None) -> dict:
