@@ -274,3 +274,11 @@ equipment_inspections(id)는 최신 회차 목록, inspection_version(visit_id, 
 페이지 ID·사진 ID·결과 스냅샷입니다. 재출력에는 저장된 버전을 읽습니다. 기존 CSV 작성기는 그대로 사용합니다.
 previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후보를 반환합니다. 기준일이 비면 선택 전 상태입니다.
 
+`equipment_inspections(id)`는 미연결 B3 로그도 source="legacy_exam", b3_exam_log_id로 반환합니다.
+연결한 로그는 해당 회차로 한 번만 표시됩니다. 후속 버전의 results에서 로그 ID를 생략하면 기존 연결을 보존합니다.
+기록부·확정 회차가 연결된 장비의 B3 신규 검사는 동일한 날짜 출처에서 이번 검사일 전의 최근일을 선택합니다.
+기존 출력 요청의 재시도는 원래 스냅샷을 사용합니다. 특정 정정 버전을 뽑으려면
+`results={"photo_first":"first.png","values":["4"]}`에 실제 첫 사진명과 출력 순서의 변환값을 담아 확정하고
+`controller.export_inspection_versions([(visit_id, version)], out_path)`를 호출하세요.
+확정된 장비·직전일·값을 읽어 기존 CSV/TXT 작성기로 출력합니다. 필수 출력값이 없는 옛 버전은 MISSING_EXPORT_SNAPSHOT입니다.
+

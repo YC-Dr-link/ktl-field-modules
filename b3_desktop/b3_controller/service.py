@@ -14,7 +14,7 @@ from b3_cropper.contracts import (
 
 from .api_keys import ApiKeyProvider, has_api_key, save_api_key
 from .protocols import (
-    RecordImportIndex, RecordPageCounter,
+    InspectionVersionReader, RecordImportIndex, RecordPageCounter,
     DeviceRepository, DocCropper, Exporter, LcdDeviceRepository, LcdDraftDeletion, LocalOCREngine, PhotoMasker,
     Stage1Extractor, Stage2CpuProcessor, Stage3QualityGate, TileRenderer, VisionAIClient,
 )
@@ -593,6 +593,30 @@ class ExamController:
             raw, convert = (item.raw_value, item.convert) if isinstance(item, PhotoValue) else item
             by_index[index] = (raw, convert)
         return day, tuple(self._exporter.format_value(*by_index[index]) for index in range(count))
+
+    def export_inspection_versions(
+        self, selections: Sequence[tuple[str, int]], out_path: str | Path, *,
+        fmt: Literal["csv", "txt"] = "csv", encoding: Literal["utf-8-sig", "cp949"] = "utf-8-sig",
+    ) -> Path:
+        """Reprint exactly the selected confirmed versions without inserting another inspection."""
+        rows = []
+        for visit_id, version in selections:
+            if type(version) is not int or version < 1:
+                raise ControllerError("INVALID_VERSION", "Choose a specific confirmed version")
+            visit = cast(InspectionVersionReader, self._repo).inspection_version(visit_id, version)
+            snapshot = visit["snapshot"]
+            results, equipment = snapshot["results"], snapshot["equipment"]
+            values = results.get("values")
+            first = results.get("photo_first")
+            if (visit["state"] != "confirmed" or not isinstance(values, list) or not values
+                    or not all(isinstance(v, str) and v.strip() for v in values)
+                    or not isinstance(first, str) or not first.strip()):
+                raise ControllerError("MISSING_EXPORT_SNAPSHOT", "The selected version lacks a confirmed output row")
+            serial = equipment.get("manufacturer_serial") or equipment.get("sticker") or ""
+            record = DeviceRecord(serial, equipment["model"], equipment["name"], equipment.get("maker", ""),
+                                  equipment.get("approval_no", ""), "", "")
+            rows.append(ExportRow(first, serial, record, tuple(values), snapshot["previous_exam"]["date"] or ""))
+        return self._exporter.export(rows, out_path, fmt=fmt, encoding=encoding)
 
     def finalize_batch_and_export(
         self, sessions: Sequence[ExamSession], out_path: str | Path, *,

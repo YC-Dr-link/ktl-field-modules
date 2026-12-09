@@ -705,16 +705,21 @@ class SQLiteDeviceRepository:
                 or not isinstance(results, dict)):
             raise DatabaseError("INVALID_INSPECTION", "Invalid photo, page or value payload")
         payload = {"photos": list(photos), "record_pages": list(record_pages), "results": results}
-        encoded = json.dumps([equipment_id, expected_version, state, exam_date, payload], allow_nan=False,
-                             ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-        fingerprint = hashlib.sha256(encoded).hexdigest()
+        def fingerprint_for(owner_id):
+            encoded = json.dumps([owner_id, expected_version, state, exam_date, payload], allow_nan=False,
+                                 ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+            return hashlib.sha256(encoded).hexdigest()
+        fingerprint = fingerprint_for(equipment_id)
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             owner = self.equipment_detail(equipment_id)
+            equipment_id = owner["equipment_id"]
             replay = self._db.execute("SELECT version,request_hash FROM field_inspection_versions "
                                       "WHERE visit_id=? AND request_key=?", (visit_id, request_key)).fetchone()
             if replay:
-                if replay["request_hash"] != fingerprint:
+                owners = self._db.execute("SELECT id FROM field_equipment WHERE id=? OR merged_into=?",
+                                          (equipment_id, equipment_id))
+                if not any(fingerprint_for(row[0]) == replay["request_hash"] for row in owners):
                     raise DatabaseError("REQUEST_CONFLICT", "Request key reused with different contents")
                 return self.inspection_version(visit_id, replay["version"])
             self._db.execute("INSERT OR IGNORE INTO field_inspections VALUES(?,?)", (visit_id, equipment_id))
@@ -739,6 +744,16 @@ class SQLiteDeviceRepository:
                                         (page, equipment_id)).fetchone():
                     raise DatabaseError("INVALID_RECORD_LINK", "Record page belongs to another device or is missing")
             payload["equipment"] = {k: owner[k] for k in ("sticker", "manufacturer_serial", "model", "name")}
+            link = self._db.execute("SELECT exam_log_id FROM field_exam_links WHERE visit_id=?", (visit_id,)).fetchone()
+            if link:
+                payload["results"] = {**results, "b3_exam_log_id": link[0]}
+            # Freeze export master values so later OCR, corrections and sticker edits cannot change a reprint.
+            legacy = self._db.execute("SELECT approval_no,maker FROM devices WHERE id=?", (owner["legacy_id"],)).fetchone()
+            source = dict(legacy) if legacy else {}
+            if record_pages:
+                row = self._db.execute("SELECT fields_json FROM field_record_pages WHERE id=?", (record_pages[-1],)).fetchone()
+                source = json.loads(row[0])
+            payload["equipment"].update({key: source.get(key, "") for key in ("approval_no", "maker")})
             payload["previous_exam"] = self.previous_inspection(equipment_id, exam_date, exclude_visit=visit_id)
             version = expected_version + 1
             self._db.execute("INSERT INTO field_inspection_versions VALUES(?,?,?,?,?,?,?)",
@@ -747,17 +762,23 @@ class SQLiteDeviceRepository:
 
     @_db_operation
     def equipment_inspections(self, equipment_id: int) -> list[dict]:
-        self.equipment_detail(equipment_id)
-        return [dict(r) for r in self._db.execute("""SELECT v.visit_id,v.version,v.state,v.exam_date
+        owner = self.equipment_detail(equipment_id)
+        return [dict(r) for r in self._db.execute("""SELECT v.visit_id,v.version,v.state,v.exam_date,
+                'inspection' AS source,l.exam_log_id AS b3_exam_log_id
             FROM field_latest_versions v JOIN field_inspections i USING(visit_id)
-            WHERE i.equipment_id=? ORDER BY v.exam_date DESC,v.visit_id""", (equipment_id,))]
+            LEFT JOIN field_exam_links l USING(visit_id) WHERE i.equipment_id=?
+            UNION ALL SELECT NULL,NULL,'confirmed',e.exam_date,'legacy_exam',e.id FROM exam_logs e
+            WHERE e.device_id=? AND NOT EXISTS(SELECT 1 FROM field_exam_links k WHERE k.exam_log_id=e.id)
+            ORDER BY exam_date DESC,visit_id""", (owner["equipment_id"], owner["legacy_id"]))]
 
     @_db_operation
     def previous_inspection(self, equipment_id: int, exam_date: str | None, *, exclude_visit: str = "") -> dict:
-        self.equipment_detail(equipment_id)
+        equipment_id = self._canonical_equipment_id(equipment_id)
         candidates = [dict(r) for r in self._db.execute("""SELECT day AS date, source, ref AS id, version
-            FROM field_date_sources WHERE equipment_id=? AND (source!='inspection' OR ref!=?) ORDER BY day,source,ref""",
-            (equipment_id, exclude_visit))]
+            FROM field_date_sources WHERE equipment_id=? AND (source!='inspection' OR ref!=?)
+            AND NOT(source='legacy_exam' AND EXISTS(SELECT 1 FROM field_exam_links k
+                    WHERE k.visit_id=? AND k.exam_log_id=ref)) ORDER BY day,source,ref""",
+            (equipment_id, exclude_visit, exclude_visit))]
         if exam_date is None:
             return {"date": None, "needs_exam_date": True, "candidates": candidates}
         cutoff = date.fromisoformat(exam_date).isoformat()
@@ -857,6 +878,7 @@ class SQLiteDeviceRepository:
             self._db.execute("UPDATE field_equipment SET legacy_id=NULL,merged_into=? WHERE id=?", (target_id, old_id))
             self._db.execute("UPDATE field_equipment SET legacy_id=? WHERE id=?", (source["legacy_id"], target_id))
             self._db.execute("UPDATE field_record_pages SET equipment_id=? WHERE equipment_id=?", (target_id, old_id))
+            self._db.execute("UPDATE field_inspections SET equipment_id=? WHERE equipment_id=?", (target_id, old_id))
             return self.equipment_detail(target_id)
 
     @_db_operation
@@ -1011,9 +1033,21 @@ class SQLiteDeviceRepository:
         row = self._db.execute("SELECT id FROM devices WHERE serial_no=?", (serial_no.strip(),)).fetchone()
         return row["id"] if row is not None else None
 
-    def _device_by_serial(self, clean_serial: str) -> DeviceRecord | None:
+    def _device_by_serial(self, clean_serial: str, exam_date: str | None = None) -> DeviceRecord | None:
         row = self._device_row(clean_serial)
-        return _record(row) if row else None
+        return self._record_for_exam(row, exam_date) if row else None
+
+    def _record_for_exam(self, row, exam_date):
+        record = _record(row)
+        owner = self._db.execute("""SELECT f.id FROM field_equipment f WHERE f.legacy_id=?
+            AND (EXISTS(SELECT 1 FROM field_record_pages p WHERE p.equipment_id=f.id)
+                 OR EXISTS(SELECT 1 FROM field_latest_versions v JOIN field_inspections i USING(visit_id)
+                           WHERE i.equipment_id=f.id AND v.state='confirmed'))""", (row["id"],)).fetchone()
+        if owner is None:
+            return record
+        latest = self._db.execute("""SELECT max(day) FROM field_date_sources WHERE equipment_id=?
+                                  AND (? IS NULL OR day<?)""", (owner[0], exam_date, exam_date)).fetchone()[0]
+        return replace(record, last_exam_date=latest)
 
     @_db_operation
     def get_by_serial(self, serial_no: str) -> DeviceRecord | None:
@@ -1344,7 +1378,7 @@ class SQLiteDeviceRepository:
                 return [DeviceRecord(**r) if r is not None else None for r in json.loads(saved["records_json"])]
 
         # Freeze all previous dates before updating even the first device.
-        records = [self._device_by_serial(exam.serial_no.strip()) for exam in exams]
+        records = [self._device_by_serial(exam.serial_no.strip(), exam.exam_date) for exam in exams]
         for exam, record in zip(exams, records):
             if record is not None:
                 self._insert_exam(exam.serial_no, exam.exam_date, exam.photo_first, list(exam.values),
@@ -1666,7 +1700,7 @@ class SQLiteDeviceRepository:
             device_id = device["id"]
             self._validate_live_fields(device_id, chunks, strict=review_mode is not None,
                                        expected_templates=expected_templates)
-            snapshot_record = _record(device)
+            snapshot_record = self._record_for_exam(device, day)
             prev_last_exam_date = snapshot_record.last_exam_date
             snapshot = {"prev_last_exam_date": prev_last_exam_date, "exam_date": day,
                         "export_last_exam_date_override": export_last_exam_date_override,
