@@ -627,12 +627,15 @@ class ExamController:
             first = results.get("photo_first")
             if (visit["state"] != "confirmed" or not isinstance(values, list) or not values
                     or not all(isinstance(v, str) and v.strip() for v in values)
-                    or not isinstance(first, str) or not first.strip()):
+                    or not isinstance(first, str) or not first.strip() or "maker" not in equipment
+                    or "approval_no" not in equipment):
                 raise ControllerError("MISSING_EXPORT_SNAPSHOT", "The selected version lacks a confirmed output row")
             serial = equipment.get("manufacturer_serial") or equipment.get("sticker") or ""
             record = DeviceRecord(serial, equipment["model"], equipment["name"], equipment.get("maker", ""),
                                   equipment.get("approval_no", ""), "", "")
-            rows.append(ExportRow(first, serial, record, tuple(values), snapshot["previous_exam"]["date"] or ""))
+            override = snapshot.get("export_previous_override")
+            rows.append(ExportRow(first, serial, record, tuple(values), snapshot["previous_exam"]["date"] or ""
+                                  if override is None else override))
         return self._exporter.export(rows, out_path, fmt=fmt, encoding=encoding)
 
     def finalize_batch_and_export(
