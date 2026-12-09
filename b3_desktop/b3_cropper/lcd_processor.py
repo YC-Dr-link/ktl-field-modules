@@ -213,12 +213,21 @@ def _field_diagnostic(panel: _Panel, bounds, output_wh):
 def slice_template_chunks(
     photo: SafeImage, stage1: Stage1Result, template: TemplateSpec,
 ) -> tuple[FieldChunk, ...]:
+    panel = _field_panel(photo, stage1, template)
+    return _slice_panel_chunks(photo, stage1, template, panel)
+
+
+def _field_panel(photo, stage1, template):
     panel = _rectify_panel(
         photo, stage1, template.panel_mode, (template.canon_w, template.canon_h),
     )
     if panel.source.startswith("fallback_") and min(panel.display.shape[:2]) < 88:
         panel.display = cv2.resize(panel.display, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
         panel.native_to_display = np.float64([[2, 0, 0.5], [0, 2, 0.5], [0, 0, 1]])
+    return panel
+
+
+def _slice_panel_chunks(photo, stage1, template, panel):
     chunks = []
     for field in template.fields:
         if not _valid_box(field.rel_box):
@@ -248,11 +257,25 @@ def slice_template_chunks(
     return tuple(chunks)
 
 
+def capture_review_pixels(photo: SafeImage, stage1: Stage1Result, template: TemplateSpec, field: str) -> dict:
+    """Derive the panel AND field from the same masked source and exact review transform."""
+    panel = _field_panel(photo, stage1, template)
+    spec = next(f for f in template.fields if f.field_key == field)
+    chunk = next(c for c in _slice_panel_chunks(photo, stage1, template, panel) if c.field_key == field)
+    image = _decode(photo.clean_png_bytes)
+    return dict(photo=photo.source_sha256, source_sha256=photo.source_sha256, screen=stage1.screen_type,
+                field=field, source_size=image.shape[1::-1], panel_box=_roi_bounds(image,stage1.lcd_box_ltrb),
+                field_box=_roi_bounds(panel.display,spec.rel_box), panel_png=_clean_png(panel.display),
+                field_png=chunk.chunk_png_bytes, template_revision=template.revision, rot_cw=stage1.rot_cw,
+                lcd_box_ltrb=stage1.lcd_box_ltrb)
+
+
 class DefaultStage2CpuProcessor:
     """Stateless implementation of the Stage 2 operations."""
 
     extract_lcd_panel = staticmethod(extract_lcd_panel)
     slice_chunks = staticmethod(slice_template_chunks)
+    capture_review_pixels = staticmethod(capture_review_pixels)
 
     @staticmethod
     def compose_e1_tile_sheets(

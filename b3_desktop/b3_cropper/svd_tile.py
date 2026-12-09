@@ -31,6 +31,25 @@ def verify_panel_field(panel_png: bytes, field_box, field_png: bytes) -> None:
             raise ValueError("Field pixels do not match the panel rectangle")
 
 
+def capture_source_rectangles(photo, source_bytes, screen, field, panel_box, field_box):
+    """For a reader-owned photo ID and boxes, derive both crops from the one supplied source raster."""
+    import hashlib
+    def crop(image, box):
+        if (len(box) != 4 or not all(type(v) is int for v in box)
+                or not (0 <= box[0] < box[2] <= image.width and 0 <= box[1] < box[3] <= image.height)):
+            raise ValueError("Capture rectangle outside reader source")
+        return image.crop(tuple(box))
+    def png(image):
+        out = BytesIO()
+        image.save(out, "PNG")
+        return out.getvalue()
+    with Image.open(BytesIO(source_bytes)) as im:
+        panel = crop(im, panel_box)
+        return dict(photo=photo, source_sha256=hashlib.sha256(source_bytes).hexdigest(), screen=screen,
+                    field=field, source_size=im.size, panel_box=panel_box, field_box=field_box,
+                    panel_png=png(panel), field_png=png(crop(panel,field_box)))
+
+
 # Index by ink strength; numeric maxima must be taken before palette lookup.
 INK_PALETTE_BGR = np.array([(255, 255, 255), (20, 115, 255), (210, 35, 185), (65, 25, 15)], dtype=np.uint8)
 # The diameter of a +/-1 LSB RGB noise cube bounds its projection onto any unit PC.

@@ -539,6 +539,22 @@ class LcdExamSession:
         self._read(request)
         return saved
 
+    def capture_review_pixels(self, photo: str, screen: str, field: str) -> dict:
+        """Reader-side evidence provider. Never accepts panel bytes or geometry from the UI."""
+        with self._lock:
+            indices = [i for i, image in enumerate(self.batch.screens) if image.source_sha256 == photo]
+            if len(indices) != 1:
+                raise ControllerError("INVALID_SAMPLE_SOURCE", "Select a unique original photo")
+            i, = indices
+            reading = self.stage1_by_photo.get(i)
+            template = self.templates.get(screen)
+            if reading is None or reading.screen_type != screen or template is None:
+                raise ControllerError("INVALID_SAMPLE_SOURCE", "Reload the photos and their confirmed template")
+            capture = getattr(self._stage2, "capture_review_pixels", None)
+            if capture is None:
+                raise ControllerError("INVALID_SAMPLE_SOURCE", "Reader cannot reproduce source-bound evidence")
+            return capture(self.batch.screens[i], reading, template, field)
+
     def preview_lcd_panel(
         self, photo_index: int, panel_mode: Literal["mono_lcd", "tft_inner_white"] = "mono_lcd",
         canon_wh: tuple[int, int] = (640, 320),

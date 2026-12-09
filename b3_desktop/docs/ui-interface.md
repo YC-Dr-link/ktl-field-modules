@@ -292,7 +292,7 @@ previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후
 0.1.3 배포 앱의 화면 연결은 별도 통합 작업입니다. 네트워크·외부 AI가 필요하지 않습니다.
 
     from b3_controller.review_samples import save_reviewed_inspection, export_review_samples
-    from b3_cropper.svd_tile import png_size, verify_panel_field
+    from b3_cropper.svd_tile import png_size, verify_panel_field, capture_source_rectangles
     from b3_exporter.writer import format_value
     repo.set_ocr_collection(True)
     visit = dict(equipment_id=id, visit_id=visit_id, expected_version=0, request_key=request_id,
@@ -304,19 +304,30 @@ previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후
                     ocr_text="0.883", confirmed_text="0.882", output_value="882",
                     convert="x1000", position_reliable=True, png_size=png_size, format_value=format_value,
                     verify_panel_field=verify_panel_field)
-    confirmed = save_reviewed_inspection(repo, inspection=visit, samples=[evidence])
+    # 앱 조립 시 주입. reader_store는 실제 앱이 소유하는 판독 결과/사진 저장소 인터페이스입니다.
+    def capture(photo_id, screen, field):
+        original, panel_bounds, field_bounds = reader_store.read_source_and_boxes(photo_id, screen, field)
+        return capture_source_rectangles(photo_id, original, screen, field, panel_bounds, field_bounds)
+    confirmed = save_reviewed_inspection(repo, inspection=visit, samples=[evidence], capture=capture)
     samples = repo.review_samples(visit_id, confirmed["version"])
     export_review_samples(repo, [samples[0]["id"]], selected_zip_path)
 
 - value_index는 같은 버전의 results.values에서 해당 칸의 위치입니다. convert는 기존 format_value의
   number/x1000 규칙입니다. 화면 원문·확정 텍스트·변환값을 구분하며 변환값 불일치는 거절합니다.
 - source_size·panel_box는 원본 사진, field_box는 패널 PNG의 반열린 정수 LTRB 좌표입니다.
+  capture 콜백은 UI 요청에서 만들지 않고 앱 판독기가 관리하는 원본·위치로부터 패널과 칸을 다시 생성합니다.
+  불투명한 photo ID와 실제 원본의 연결은 판독기 저장소가 보장합니다. SHA-256 ID이면 실제 원본 SHA와도 대조합니다.
   일반 앱은 같은 패널의 실제 필드 영역과 필드 PNG의 픽셀이 일치해야 합니다. 자동 승인과
   위치를 신뢰할 수 없는 칸은 학습 샘플에서 제외합니다. 판독기 버전은 호출자가 제공합니다.
 - save_reviewed_inspection이 확정 버전과 선택 이미지·SHA·좌표·검수 출처를 SQLite 한 트랜잭션으로
   기록합니다. 실패하면 부분 저장하지 않습니다. 정정 시 같은 visit_id, 새로운 request_key,
   expected_version과 새 화면 확정값을 사용합니다. 같은 요청을 재시도할 때 입력은 유지합니다.
 - B3는 값을 표시한 당시 패널을 보존해 evidence.panel_png로 넘기고, field_png는 get_chunk_png로
+  읽으며 capture에는 원래 사진·판독 위치·템플릿을 보유한 session.capture_review_pixels를 연결합니다.
+  원 세션/정확한 판독 입력이 없고 검증된 샘플도 없다면 수집을 보류합니다. 처음 수집할 때 B3 DB
+  자체의 사람 승인/수정과 당시 텍스트가 확인돼야 하며 자동 승인만 된 B3 결과는 건너뜁니다.
+  다른 검수 출처나 화면·템플릿 리비전·칸·패널 바이트를 같은 표본에 섞을 수 없습니다.
+- B3 원본 칸은 get_chunk_png로
   읽습니다. evidence에는 b3_chunk_id를, 최초 확정 results에는 b3_exam_log_id를 추가합니다.
   이 경우 필드 PNG는 원래의 정렬·확대한 칸일 수 있으므로 실제 B3 로그의 소유자·사진 SHA·
   필드키·OCR 원문·칸 PNG를 대조합니다. 원본 사진과 rectified 패널의 관계는 판독기에서
@@ -328,5 +339,7 @@ previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후
   재시도할 수 있습니다. 현재 버전에 대응하는 근거가 없는 과거 자료는 원본 칸을 임의로
   정답으로 간주하지 않습니다. 기존 샘플은 조회되지만 revision_verified=False이면 ZIP 추출 전
   새 버전으로 다시 확인해야 합니다.
+- 같은 request_key 재시도는 최초 확정 시의 수집 여부를 재사용합니다. 설정이 중간에 바뀌어도
+  기존 버전을 돌려주며, 쓰기 직전에 설정이 바뀌면 COLLECTION_CHANGED로 전체를 다시 시도합니다.
 - ZIP은 manifest.json 및 images/{sha256}.png입니다. 선택한 자료만 포함하며 기존 출력은
   export_inspection_versions 또는 종전 B3 출력 경로에서 계속 생성합니다.
