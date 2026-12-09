@@ -243,7 +243,7 @@ controller = ExamController(
 PDF와 기존 cropper가 지원하는 래스터 이미지를 받습니다. 페이지 번호는 0부터 시작합니다.
 실패는 source/page_index와 함께 반환하며 성공한 다른 페이지 결과는 계속 전달합니다.
 not_record, needs_serial, needs_check, new_candidate, existing_candidate, already_imported를 구분합니다.
-번호 보정은 `controller.preview_record_page(path, index, confirmed_serial="MFG-A")`로 한 쪽만 다시 읽습니다.
+번호 보정은 `controller.preview_record_page(path, index, confirmed_serial="MFG-A", expected_sha=file_sha)`로 한 쪽만 다시 읽습니다.
 미리보기 단계는 기존 장비를 수정하지 않습니다. 다음은 사용자가 날짜와 연결 대상을 확인한 뒤 호출합니다.
 
     page = repo.confirm_record_page(file_sha, page_index, proposal["record"],
@@ -281,6 +281,9 @@ previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후
 `results={"photo_first":"first.png","values":["4"]}`에 실제 첫 사진명과 출력 순서의 변환값을 담아 확정하고
 `controller.export_inspection_versions([(visit_id, version)], out_path)`를 호출하세요.
 확정된 장비·직전일·값을 읽어 기존 CSV/TXT 작성기로 출력합니다. 필수 출력값이 없는 옛 버전은 MISSING_EXPORT_SNAPSHOT입니다.
+
+
+승격 시 구 DB에 아직 남은 최초·최근일과 새 등록 시 확인 날짜를 별도로 보존합니다. 이미 소실된 중간 날짜는 추정하지 않습니다. 최초 연결 미리보기에서 exclude_b3_exam_log_id로 같은 B3 검사를 뺄 수 있습니다. 연결된 초안과 기존 확정 로그는 함께 표시하고, 새 버전을 확정한 뒤에만 중복 행을 숨깁니다. 연결한 B3 로그의 저장된 첫 사진·값·직전 대체값을 재출력에 사용합니다. 과거 회차에 제조사·승인번호의 스냅샷이 없는 경우 MISSING_EXPORT_SNAPSHOT입니다. 기존 저수준 review_mode=None 호출의 날짜 계약은 유지하며 화면의 신규 검사 확정은 기준일보다 앞선 이력만 사용합니다.
 
 ## 검수 LCD 샘플 선택 수집 · #36
 

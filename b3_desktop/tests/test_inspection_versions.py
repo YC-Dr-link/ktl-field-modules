@@ -74,3 +74,37 @@ def test_forward_date_correction_self_exclusion_export_and_id_link(tmp_path):
             rows = list(csv.reader(stream))
         assert [r[-1] for r in rows] == ["3", "4"]
         assert [r[1] for r in rows] == ["", ""]
+
+
+def test_registered_dates_survive_revisit_and_search_agrees_with_lookup(tmp_path):
+    from b3_cropper.contracts import DeviceRecord
+    r = DeviceRecord("MFG","model","name","","","","")
+    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+        repo.register_device(r, ["2024-01-01","2024-02-01","2024-02-15"])
+        eid = repo.search_equipment("MFG")[0]["equipment_id"]
+        repo.record_exam("MFG", "2024-03-01", "f.png", ["3"], {})
+        assert repo.previous_inspection(eid,"2024-03-01")["date"]=="2024-02-15"
+        assert repo.previous_inspection(eid,"2024-02-10")["date"]=="2024-02-01"
+        repo.confirm_record_page("a"*64,0,r,["2025-01-04"],equipment_id=eid)
+        assert repo.search("MFG")[0].last_exam_date==repo.get_by_serial("MFG").last_exam_date=="2025-01-04"
+
+
+def test_draft_does_not_hide_legacy_and_linked_export_inherits_original_row(tmp_path):
+    import csv
+    from test_lcd_db import SERIAL,finalize
+    from b3_controller import ExamController
+    from b3_exporter import CsvTxtExporter
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        log,_,_=finalize(repo, export_last_exam_date_override="REQ-17")
+        eid=repo.search_equipment(SERIAL)[0]["equipment_id"]
+        data=dict(equipment_id=eid,visit_id="v",expected_version=0,request_key="draft",exam_date=None,
+                  state="draft",photos=[],record_pages=[],results={"b3_exam_log_id":log})
+        assert repo.previous_inspection(eid,"2025-01-01",exclude_b3_exam_log_id=log)["date"] is None
+        repo.save_inspection(**data)
+        assert {r["source"] for r in repo.equipment_inspections(eid)}=={"legacy_exam","inspection"}
+        repo.save_inspection(**dict(data,expected_version=1,request_key="confirm",state="confirmed",exam_date="2024-03-01"))
+        assert len(repo.equipment_inspections(eid))==1
+        ctl=ExamController(cropper=None,ocr=None,repo=repo,masker=None,vision=None,exporter=CsvTxtExporter())
+        with ctl.export_inspection_versions([("v",2)],tmp_path/"out.csv").open(encoding="utf-8-sig",newline="") as f:
+            row,=csv.reader(f)
+            assert row[:2]==["synthetic.png","REQ-17"] and row[-1]=="3"

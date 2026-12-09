@@ -1,9 +1,12 @@
 import hashlib
 import re
+from contextlib import contextmanager
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 
 from b3_cropper.contracts import (
@@ -34,6 +37,16 @@ _EXAM_DATE = re.compile(r"(\d{4})\s*([./-])\s*(\d{1,2})\s*\2\s*(\d{1,2})")
 
 class ControllerError(B3Error):
     """An exam cannot be finalized with the supplied inputs."""
+
+
+@contextmanager
+def _record_snapshot(source):
+    """Hash and render the same local bytes even if incoming scans are replaced during review."""
+    with TemporaryDirectory(prefix="b3-record-") as directory:
+        path = Path(directory) / ("document" + Path(source).suffix)
+        copyfile(source, path)
+        with path.open("rb") as stream:
+            yield path, hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _utf8_text(value: object) -> bool:
@@ -416,8 +429,14 @@ class ExamController:
             field_statuses=statuses, field_crops=_field_crops(bundle), past_dates=tuple(past_dates),
         )
 
-    def preview_record_page(self, source: str | Path, page_index: int, *, confirmed_serial: str | None = None) -> dict:
+    def preview_record_page(self, source: str | Path, page_index: int, *, confirmed_serial: str | None = None,
+                            expected_sha: str | None = None) -> dict:
         """Read a single page without updating any device, even for a known serial."""
+        if expected_sha is not None:
+            with _record_snapshot(source) as (snapshot, digest):
+                if digest != expected_sha:
+                    raise ControllerError("RECORD_FILE_CHANGED", "Reload the changed document before correcting this page")
+                return self.preview_record_page(snapshot, page_index, confirmed_serial=confirmed_serial)
         bundle, = self._cropper.crop_document(
             source, None, user_dir=self._user_preset_dir, page_indices=(page_index,))
         key = bundle.serial_crop
@@ -443,21 +462,19 @@ class ExamController:
         """Yield independent outcomes; the importer may confirm each successful page immediately."""
         for source in sources:
             try:
-                with Path(source).open("rb") as stream:
-                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                count = cast(RecordPageCounter, self._cropper).record_page_count(source)
+                with _record_snapshot(source) as (snapshot, digest):
+                    count = cast(RecordPageCounter, self._cropper).record_page_count(snapshot)
+                    for index in range(count):
+                        identity = {"source": str(source), "file_sha": digest, "page_index": index}
+                        try:
+                            prior = cast(RecordImportIndex, self._repo).imported_record_page(digest, index)
+                            outcome = ({"status": "already_imported", "page": prior} if prior
+                                       else self.preview_record_page(snapshot, index))
+                        except Exception as exc:
+                            outcome = {"status": "failed", "error": str(exc)}
+                        yield {**identity, **outcome}
             except Exception as exc:
                 yield {"source": str(source), "page_index": None, "status": "failed", "error": str(exc)}
-                continue
-            for index in range(count):
-                identity = {"source": str(source), "file_sha": digest, "page_index": index}
-                try:
-                    prior = cast(RecordImportIndex, self._repo).imported_record_page(digest, index)
-                    outcome = ({"status": "already_imported", "page": prior} if prior
-                               else self.preview_record_page(source, index))
-                except Exception as exc:
-                    outcome = {"status": "failed", "error": str(exc)}
-                yield {**identity, **outcome}
 
     def confirm_device(
         self, record: DeviceRecord, past_dates: list[str] | None = None,
@@ -610,12 +627,15 @@ class ExamController:
             first = results.get("photo_first")
             if (visit["state"] != "confirmed" or not isinstance(values, list) or not values
                     or not all(isinstance(v, str) and v.strip() for v in values)
-                    or not isinstance(first, str) or not first.strip()):
+                    or not isinstance(first, str) or not first.strip() or "maker" not in equipment
+                    or "approval_no" not in equipment):
                 raise ControllerError("MISSING_EXPORT_SNAPSHOT", "The selected version lacks a confirmed output row")
             serial = equipment.get("manufacturer_serial") or equipment.get("sticker") or ""
             record = DeviceRecord(serial, equipment["model"], equipment["name"], equipment.get("maker", ""),
                                   equipment.get("approval_no", ""), "", "")
-            rows.append(ExportRow(first, serial, record, tuple(values), snapshot["previous_exam"]["date"] or ""))
+            override = snapshot.get("export_previous_override")
+            rows.append(ExportRow(first, serial, record, tuple(values), snapshot["previous_exam"]["date"] or ""
+                                  if override is None else override))
         return self._exporter.export(rows, out_path, fmt=fmt, encoding=encoding)
 
     def finalize_batch_and_export(
