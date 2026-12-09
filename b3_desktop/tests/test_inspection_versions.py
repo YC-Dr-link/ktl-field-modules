@@ -40,3 +40,37 @@ def test_revised_legacy_log_does_not_survive_as_old_previous_date(tmp_path):
                              results={"b3_exam_log_id": log_id})
         assert repo.previous_inspection(eid, "2025-01-01")["date"] == "2024-02-01"
         assert repo.equipment_detail(eid)["recent_exam_date"] == "2024-02-01"
+
+
+def test_forward_date_correction_self_exclusion_export_and_id_link(tmp_path):
+    import csv
+    from test_lcd_db import SERIAL, finalize
+    from b3_controller import ExamController
+    from b3_exporter import CsvTxtExporter
+
+    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+        kept = repo.create_equipment("TAG")["equipment_id"]
+        log_id, _, _ = finalize(repo)
+        old = repo.search_equipment(SERIAL)[0]["equipment_id"]
+        assert repo.equipment_inspections(old)[0]["b3_exam_log_id"] == log_id
+        args = dict(expected_version=0, request_key="one", state="confirmed", exam_date="2024-03-01",
+                    photos=["one.png"], record_pages=[], results={"b3_exam_log_id": log_id,
+                    "photo_first": "one.png", "values": ["3"]})
+        snap = repo.save_inspection(old, "v", **args)["snapshot"]
+        assert snap["previous_exam"]["date"] is None
+        assert snap["previous_exam"] == repo.previous_inspection(old, "2024-03-01", exclude_visit="v")
+        assert repo.lookup_for_exam(SERIAL)[0].last_exam_date == "2024-03-01"
+        repo.link_b3_equipment(kept, old, expected_serial=SERIAL, expected_sticker="TAG")
+        assert repo.inspection_version("v", 1)["equipment_id"] == kept
+        assert repo.save_inspection(kept, "v", **args)["version"] == 1
+        row, = repo.equipment_inspections(kept)
+        assert row["visit_id"] == "v" and row["b3_exam_log_id"] == log_id
+        snap2 = repo.save_inspection(old, "v", **dict(args, expected_version=1, request_key="two",
+                                    results={"photo_first": "one.png", "values": ["4"]}))["snapshot"]
+        assert snap2["results"]["b3_exam_log_id"] == log_id
+        ctl = ExamController(cropper=None, masker=None, repo=repo, ocr=None, vision=None, exporter=CsvTxtExporter())
+        out = ctl.export_inspection_versions([("v", 1), ("v", 2)], tmp_path / "out.csv")
+        with out.open(encoding="utf-8-sig", newline="") as stream:
+            rows = list(csv.reader(stream))
+        assert [r[-1] for r in rows] == ["3", "4"]
+        assert [r[1] for r in rows] == ["", ""]

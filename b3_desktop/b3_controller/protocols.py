@@ -21,6 +21,10 @@ class RecordImportIndex(Protocol):
     def imported_record_page(self, file_sha: str, page_index: int) -> dict | None: ...
 
 
+class InspectionVersionReader(Protocol):
+    def inspection_version(self, visit_id: str, version: int) -> dict: ...
+
+
 @runtime_checkable
 class DocCropper(Protocol):
     def crop_document(
