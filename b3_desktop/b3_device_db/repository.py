@@ -727,6 +727,7 @@ class SQLiteDeviceRepository:
         if not key:
             raise DatabaseError("MISSING_STICKER", "Enter the equipment sticker number")
         with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
             equipment_id = self._canonical_equipment_id(equipment_id)
             try:
                 changed = self._db.execute("UPDATE field_equipment SET sticker=? WHERE id=? AND sticker IS ?",
