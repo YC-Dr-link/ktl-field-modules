@@ -1,7 +1,7 @@
 """Types shared with callers. All boxes use (left, top, right, bottom)."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypedDict
 
@@ -142,6 +142,8 @@ class DeviceRecord:
     first_exam_date: str | None = None
     last_exam_date: str | None = None
     extra_fields: dict[str, str] | None = None
+    edit_equipment_id: int | None = field(default=None, kw_only=True, compare=False, repr=False)
+    edit_revision: int | None = field(default=None, kw_only=True, compare=False, repr=False)
 
 
 @dataclass(frozen=True)

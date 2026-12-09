@@ -407,7 +407,7 @@ def _prefer_company(rows, maker):
 
 
 def _record(row):
-    fields = {field: row[field] for field in DeviceRecord.__dataclass_fields__ if field != "extra_fields"}
+    fields = {field: row[field] for field in DeviceRecord.__dataclass_fields__ if field in row.keys()}
     extra = row["extra_fields_json"]
     return DeviceRecord(**fields, extra_fields=json.loads(extra) if extra is not None else None)
 
@@ -632,6 +632,9 @@ class SQLiteDeviceRepository:
                     self._db.execute("ALTER TABLE field_equipment ADD COLUMN merged_into INTEGER REFERENCES field_equipment(id)")
                 if "identity_revision" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_equipment)")}:
                     self._db.execute("ALTER TABLE field_equipment ADD COLUMN identity_revision INTEGER NOT NULL DEFAULT 1")
+                self._db.execute("""CREATE VIEW IF NOT EXISTS field_editable_devices AS
+                    SELECT d.*, f.id AS edit_equipment_id, f.identity_revision AS edit_revision
+                    FROM devices d JOIN field_equipment f ON f.legacy_id=d.id""")
                 self._db.execute("""CREATE TRIGGER IF NOT EXISTS field_identity_on_serial_change
                     AFTER UPDATE OF serial_no ON devices WHEN OLD.serial_no <> NEW.serial_no
                     BEGIN UPDATE field_equipment SET identity_revision=identity_revision+1 WHERE legacy_id=NEW.id; END""")
@@ -931,7 +934,7 @@ class SQLiteDeviceRepository:
         return self._device_by_serial(serial_no.strip())
 
     def _device_row(self, serial):
-        return self._db.execute("SELECT * FROM devices WHERE serial_no=?", (serial,)).fetchone()
+        return self._db.execute("SELECT * FROM field_editable_devices WHERE serial_no=?", (serial,)).fetchone()
 
     def _ensure_device_row(self, serial, default_model_code="UNREGISTERED"):
         row = self._device_row(serial)
@@ -1099,10 +1102,10 @@ class SQLiteDeviceRepository:
     def search(self, query: str) -> list[DeviceRecord]:
         query = query.strip()
         if not query:
-            rows = self._db.execute("SELECT * FROM devices ORDER BY updated_at DESC, id DESC")
+            rows = self._db.execute("SELECT * FROM field_editable_devices ORDER BY updated_at DESC, id DESC")
         else:
             rows = self._db.execute("""
-                SELECT * FROM devices
+                SELECT * FROM field_editable_devices
                 WHERE instr(lower(serial_no), lower(:q)) OR instr(lower(model_code), lower(:q))
                    OR instr(lower(device_name), lower(:q)) OR instr(lower(maker), lower(:q))
                 ORDER BY CASE WHEN serial_no=:q COLLATE NOCASE THEN 0
@@ -1118,6 +1121,7 @@ class SQLiteDeviceRepository:
         if not isinstance(record, DeviceRecord) or not (_nonblank(record.serial_no) and _nonblank(record.model_code)):
             raise DatabaseError("INVALID_RECORD", "일련번호와 모델명이 필요함")
         data = asdict(record)
+        edit_id, edit_revision = data.pop("edit_equipment_id"), data.pop("edit_revision")
         extra = data.pop("extra_fields")
         if (extra is not None and not _string_map(extra)) or not isinstance(past_dates, (tuple, list)):
             raise DatabaseError("INVALID_RECORD", "잘못된 기기 필드")
@@ -1137,6 +1141,11 @@ class SQLiteDeviceRepository:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             prior = self._device_row(data["serial_no"])
+            if (edit_id is not None or edit_revision is not None) and (
+                not _valid_sqlite_int(edit_id) or not _valid_sqlite_int(edit_revision) or prior is None
+                or (edit_id, edit_revision) != (prior["edit_equipment_id"], prior["edit_revision"])
+            ):
+                raise DatabaseError("STALE_EQUIPMENT", "Reload equipment before saving its details")
             if prior is not None and prior["is_registered"] and not overwrite_existing:
                 return _record(prior), False
             prior_dates = (prior["first_exam_date"], prior["last_exam_date"]) if prior else ()
@@ -1154,7 +1163,7 @@ class SQLiteDeviceRepository:
                     last_exam_date=excluded.last_exam_date, extra_fields_json=excluded.extra_fields_json,
                     updated_at=excluded.updated_at, is_registered=1
             """, data)
-            return _record(self._db.execute("SELECT * FROM devices WHERE serial_no=?", (data["serial_no"],)).fetchone())
+            return _record(self._device_row(data["serial_no"]))
 
     @_db_operation
     def update_serial(self, old_serial: str, new_serial: str, *, equipment_id: int | None = None,
