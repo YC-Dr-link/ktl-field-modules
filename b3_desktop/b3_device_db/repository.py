@@ -739,6 +739,7 @@ class SQLiteDeviceRepository:
                 return keep
             if keep["legacy_id"] is not None or source["sticker"] is not None:
                 raise DatabaseError("EQUIPMENT_LINK_CONFLICT", "Resolve conflicting device identities first")
+            self._db.execute("UPDATE field_equipment SET merged_into=? WHERE merged_into=?", (target_id, old_id))
             self._db.execute("UPDATE field_equipment SET legacy_id=NULL,merged_into=? WHERE id=?", (target_id, old_id))
             self._db.execute("UPDATE field_equipment SET legacy_id=? WHERE id=?", (source["legacy_id"], target_id))
             self._db.execute("UPDATE field_record_pages SET equipment_id=? WHERE equipment_id=?", (target_id, old_id))
