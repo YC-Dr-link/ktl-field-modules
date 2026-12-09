@@ -14,6 +14,7 @@ from b3_cropper.contracts import (
 
 from .api_keys import ApiKeyProvider, has_api_key, save_api_key
 from .protocols import (
+    RecordImportIndex, RecordPageCounter,
     DeviceRepository, DocCropper, Exporter, LcdDeviceRepository, LcdDraftDeletion, LocalOCREngine, PhotoMasker,
     Stage1Extractor, Stage2CpuProcessor, Stage3QualityGate, TileRenderer, VisionAIClient,
 )
@@ -361,7 +362,7 @@ class ExamController:
 
     def _ingest_new(
         self, bundle: PageCropBundle, key: str, serial: str, serial_status: ValueStatus,
-        *, force_read: bool = False,
+        *, force_read: bool = False, preview_only: bool = False,
     ) -> IngestPageResult:
         warnings = list(bundle.warnings)
         values, statuses, past_dates = self._read_new_fields(bundle, key, warnings)
@@ -401,7 +402,7 @@ class ExamController:
                         if name not in (key, "past_dates"))
         if unchecked or statuses.get("acquisition_date") != "auto" or not record.model_code:
             warnings.append("FIELD_NEEDS_CHECK")
-        if not warnings:
+        if not warnings and not preview_only:
             registered = self._repo.register_device(record, past_dates, overwrite_existing=force_read)
             if isinstance(registered, tuple):
                 existing, _ = registered
@@ -414,6 +415,49 @@ class ExamController:
             catalog_candidates=tuple(candidates) if len(candidates) > 1 else (), warnings=tuple(warnings),
             field_statuses=statuses, field_crops=_field_crops(bundle), past_dates=tuple(past_dates),
         )
+
+    def preview_record_page(self, source: str | Path, page_index: int, *, confirmed_serial: str | None = None) -> dict:
+        """Read a single page without updating any device, even for a known serial."""
+        bundle, = self._cropper.crop_document(
+            source, None, user_dir=self._user_preset_dir, page_indices=(page_index,))
+        key = bundle.serial_crop
+        if "TABLE_NOT_FOUND" in bundle.warnings:
+            return {"status": "not_record", "warnings": bundle.warnings}
+        if not key or "TABLE_LAYOUT_MISMATCH" in bundle.warnings:
+            return {"status": "needs_check", "warnings": bundle.warnings}
+        if confirmed_serial is None:
+            serial, status = self._ocr.read_crops((key,), only={key.field_key}).get(
+                key.field_key, ("", "needs_check"))
+        else:
+            serial, status = confirmed_serial, "auto"
+        if not _utf8_text(serial) or not serial.strip() or status != "auto":
+            return {"status": "needs_serial", "serial": serial, "crop": key.png_bytes}
+        result = self._ingest_new(bundle, key.field_key, serial.strip(), "auto", preview_only=True)
+        matches = cast(RecordImportIndex, self._repo).record_candidates(serial.strip())
+        return {"status": "existing_candidate" if matches else "new_candidate",
+                "candidates": matches, "record": result.record, "dates": result.past_dates,
+                "warnings": result.warnings, "field_statuses": result.field_statuses,
+                "field_crops": result.field_crops}
+
+    def preview_record_files(self, sources: Sequence[str | Path]):
+        """Yield independent outcomes; the importer may confirm each successful page immediately."""
+        for source in sources:
+            try:
+                with Path(source).open("rb") as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                count = cast(RecordPageCounter, self._cropper).record_page_count(source)
+            except Exception as exc:
+                yield {"source": str(source), "page_index": None, "status": "failed", "error": str(exc)}
+                continue
+            for index in range(count):
+                identity = {"source": str(source), "file_sha": digest, "page_index": index}
+                try:
+                    prior = cast(RecordImportIndex, self._repo).imported_record_page(digest, index)
+                    outcome = ({"status": "already_imported", "page": prior} if prior
+                               else self.preview_record_page(source, index))
+                except Exception as exc:
+                    outcome = {"status": "failed", "error": str(exc)}
+                yield {**identity, **outcome}
 
     def confirm_device(
         self, record: DeviceRecord, past_dates: list[str] | None = None,

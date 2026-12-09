@@ -231,3 +231,21 @@ controller = ExamController(
 연결합니다. 번호 정정은 기존 번호를 expected에 보냅니다. 중복은 STICKER_CONFLICT,
 오래된 수정은 STALE_EQUIPMENT입니다. 두 번호가 같은 문자열이어도 자동 병합하지 않습니다.
 
+## 선택형 기록부 가져오기 · #34
+
+장비만 먼저 만들고 기록부는 나중에 연결할 수 있습니다. 기존 ingest_pdf 계약은 유지합니다.
+새 가져오기 화면은 `controller.preview_record_files([path1, path2])`를 순회합니다.
+PDF와 기존 cropper가 지원하는 래스터 이미지를 받습니다. 페이지 번호는 0부터 시작합니다.
+실패는 source/page_index와 함께 반환하며 성공한 다른 페이지 결과는 계속 전달합니다.
+not_record, needs_serial, needs_check, new_candidate, existing_candidate, already_imported를 구분합니다.
+번호 보정은 `controller.preview_record_page(path, index, confirmed_serial="MFG-A")`로 한 쪽만 다시 읽습니다.
+미리보기 단계는 기존 장비를 수정하지 않습니다. 다음은 사용자가 날짜와 연결 대상을 확인한 뒤 호출합니다.
+
+    page = repo.confirm_record_page(file_sha, page_index, proposal["record"],
+                                    confirmed_dates, equipment_id=selected_equipment_id)
+
+기등록 제조번호의 연결 대상을 생략하면 SELECT_EQUIPMENT입니다. 신규 장비만 equipment_id를 생략할 수 있습니다.
+동일 파일 SHA-256 및 페이지의 재접수는 기존 ID를 반환합니다. 새 스캔의 확인 날짜는
+이전 스캔과 구분해 보존합니다. `repo.equipment_record_pages(equipment_id)`는 등록된 쪽의 파일 해시,
+페이지 인덱스, 검수된 필드·날짜를 반환합니다. 재시도 때는 같은 내용의 파일을 사용합니다.
+

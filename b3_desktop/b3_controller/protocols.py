@@ -12,6 +12,15 @@ from b3_cropper.contracts import (
 )
 
 
+class RecordPageCounter(Protocol):
+    def record_page_count(self, source: str | Path) -> int: ...
+
+
+class RecordImportIndex(Protocol):
+    def record_candidates(self, serial: str) -> list[int]: ...
+    def imported_record_page(self, file_sha: str, page_index: int) -> dict | None: ...
+
+
 @runtime_checkable
 class DocCropper(Protocol):
     def crop_document(

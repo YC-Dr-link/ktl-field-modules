@@ -131,6 +131,11 @@ def _chunk_table_sql(verdicts):
 
 
 _LCD_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS field_record_pages (
+        id INTEGER PRIMARY KEY, file_sha TEXT NOT NULL, page_index INTEGER NOT NULL,
+        equipment_id INTEGER NOT NULL REFERENCES field_equipment(id),
+        serial TEXT NOT NULL, fields_json TEXT NOT NULL, dates_json TEXT NOT NULL,
+        UNIQUE(file_sha,page_index))""",
     """CREATE TABLE IF NOT EXISTS field_equipment (
         id INTEGER PRIMARY KEY, sticker TEXT UNIQUE,
         legacy_id INTEGER UNIQUE REFERENCES devices(id), model TEXT NOT NULL DEFAULT '',
@@ -644,6 +649,55 @@ class SQLiteDeviceRepository:
 
     def __enter__(self):
         return self
+
+    @_db_operation
+    def record_candidates(self, serial: str) -> list[int]:
+        return [row[0] for row in self._db.execute("""
+            SELECT f.id FROM field_equipment f JOIN devices d ON d.id=f.legacy_id WHERE d.serial_no=?
+            UNION SELECT equipment_id FROM field_record_pages WHERE serial=? ORDER BY 1""", (serial, serial))]
+
+    @_db_operation
+    def imported_record_page(self, file_sha: str, page_index: int) -> dict | None:
+        row = self._db.execute("SELECT * FROM field_record_pages WHERE file_sha=? AND page_index=?",
+                               (file_sha, page_index)).fetchone()
+        return dict(row) if row else None
+
+    @_db_operation
+    def equipment_record_pages(self, equipment_id: int) -> list[dict]:
+        self.equipment_detail(equipment_id)
+        return [dict(row) for row in self._db.execute(
+            "SELECT * FROM field_record_pages WHERE equipment_id=? ORDER BY id", (equipment_id,))]
+
+    @_db_operation
+    def confirm_record_page(self, file_sha: str, page_index: int, record: DeviceRecord,
+                            confirmed_dates: Sequence[str], *, equipment_id: int | None = None) -> dict:
+        """Persist a reviewed page and dates. No implicit relink or overwrite of device fields."""
+        if not re.fullmatch("[0-9a-f]{64}", file_sha) or not _valid_sqlite_int(page_index, lo=0):
+            raise DatabaseError("INVALID_PAGE", "Invalid document digest or page index")
+        serial = _valid_utf8_str(record.serial_no).strip()
+        if not serial:
+            raise DatabaseError("INVALID_SERIAL", "Confirm the serial before linking")
+        try:
+            dates = sorted({date.fromisoformat(day).isoformat() for day in confirmed_dates})
+        except (TypeError, ValueError) as exc:
+            raise DatabaseError("INVALID_RECORD_DATE", "Expected confirmed ISO dates") from exc
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            prior = self.imported_record_page(file_sha, page_index)
+            if prior:
+                if prior["serial"] != serial or equipment_id not in (None, prior["equipment_id"]):
+                    raise DatabaseError("PAGE_CONFLICT", "Page already linked to a different device")
+                return prior
+            if equipment_id is None:
+                if self.record_candidates(serial):
+                    raise DatabaseError("SELECT_EQUIPMENT", "Confirm which existing equipment owns the page")
+                equipment_id = self._db.execute("INSERT INTO field_equipment(model,name) VALUES(?,?)",
+                                                (record.model_code, record.device_name)).lastrowid
+            self.equipment_detail(equipment_id)
+            self._db.execute("""INSERT INTO field_record_pages
+                (file_sha,page_index,equipment_id,serial,fields_json,dates_json) VALUES(?,?,?,?,?,?)""",
+                (file_sha, page_index, equipment_id, serial, _json(asdict(record)), _json(dates)))
+            return self.imported_record_page(file_sha, page_index)
 
     def _equipment_rows(self):
         return """SELECT f.id AS equipment_id, f.sticker, f.legacy_id, d.serial_no AS manufacturer_serial,

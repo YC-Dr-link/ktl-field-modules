@@ -444,6 +444,15 @@ def _crop_page(source, index, digest, preset, outlines=None):
     return PageCropBundle(index, serial, tuple(local), tuple(shareable))
 
 
+def record_page_count(source: str | Path) -> int:
+    """Count pages without rendering any of them. Raster inputs have one page."""
+    path = Path(source)
+    if path.suffix.lower() != ".pdf":
+        return 1
+    with _PDF_LOCK, closing(pdfium.PdfDocument(str(path))) as document:
+        return len(document)
+
+
 def crop_document(
     pdf_path: str | Path | None = None, preset: str | Path | None = None, *,
     user_dir: str | Path | None = None, page_indices: Iterable[int] | None = None,

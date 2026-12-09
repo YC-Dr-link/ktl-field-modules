@@ -1,0 +1,63 @@
+import pytest
+
+from b3_controller.service import ExamController
+from b3_cropper.contracts import DeviceRecord
+from b3_device_db.repository import DatabaseError, SQLiteDeviceRepository
+
+
+def test_reviewed_import_and_partial_retry(tmp_path):
+    fake = tmp_path / "synthetic.pdf"
+    fake.write_bytes(b"test double")
+    record = DeviceRecord("SER", "M", "Device", "", "", "", "")
+    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+        manual = repo.create_equipment("STICKER")
+        class Cropper:
+            def record_page_count(self, source):
+                return 2
+        class Controller(ExamController):
+            def preview_record_page(self, source, page_index, *, confirmed_serial=None):
+                if page_index == 1:
+                    raise ValueError("unreadable page")
+                return {"status": "existing_candidate", "record": record}
+        controller = Controller(cropper=Cropper(), repo=repo, ocr=None, vision=None, masker=None, exporter=None)
+        first, second = controller.preview_record_files([fake])
+        assert first["status"] == "existing_candidate" and second["status"] == "failed"
+        page = repo.confirm_record_page(first["file_sha"], 0, record, ["2024-01-01"],
+                                        equipment_id=manual["equipment_id"])
+        assert list(controller.preview_record_files([fake]))[0]["status"] == "already_imported"
+        assert repo.confirm_record_page(first["file_sha"], 0, record, [])["id"] == page["id"]
+        with pytest.raises(DatabaseError, match="Confirm which"):
+            repo.confirm_record_page("a"*64, 0, record, [])
+        later = repo.confirm_record_page("a"*64, 0, record, ["2025-01-01"], equipment_id=manual["equipment_id"])
+        assert later["id"] != page["id"] and repo.record_candidates("SER") == [manual["equipment_id"]]
+        assert [r["id"] for r in repo.equipment_record_pages(manual["equipment_id"])] == [page["id"], later["id"]]
+
+
+def test_new_multi_page_scan_proposes_without_writing_device(tmp_path):
+    from PIL import Image
+    from conftest import SIZE
+    from test_controller_e2e import DEVICE, write_scan
+    from b3_cropper import doc_cropper
+
+    path = tmp_path / "mixed.pdf"
+    scan = write_scan(tmp_path / "synthetic.png", DEVICE)
+    with Image.open(scan) as table:
+        Image.new("RGB", SIZE, "white").save(path, save_all=True, append_images=[table],
+                                             resolution=200, quality=98, subsampling=0)
+    class OCR:
+        def read_crops(self, crops, only=None, exclude=None):
+            return {c.field_key: (getattr(DEVICE, c.field_key, ""), "auto") for c in crops
+                    if (only is None or c.field_key in only) and c.field_key not in (exclude or set())}
+    class Vision:
+        def read_past_dates(self, crop):
+            return [("2024-04-01", "auto")]
+        def read_field_crop(self, crop, name):
+            return (getattr(DEVICE, name, ""), "auto")
+    with SQLiteDeviceRepository(tmp_path / "index.sqlite") as repo:
+        svc = ExamController(cropper=doc_cropper, ocr=OCR(), vision=Vision(), repo=repo,
+                             masker=None, exporter=None)
+        blank, found = svc.preview_record_files([path])
+        assert blank["status"] == "not_record" and found["status"] == "new_candidate"
+        assert found["record"].serial_no == DEVICE.serial_no and not repo.search_equipment()
+        corrected = svc.preview_record_page(path, 1, confirmed_serial="REVIEWED")
+        assert corrected["record"].serial_no == "REVIEWED"

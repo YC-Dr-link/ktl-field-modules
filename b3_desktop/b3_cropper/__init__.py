@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from .svd_tile import compose_e1_tile_sheets, render_color_svd_diag_png
 
 _MODULES = {
+    "record_page_count": ".doc_cropper",
     "crop_document": ".doc_cropper",
     "detect_cells_for_editor": ".doc_cropper",
     "mask_photos": ".photo_masker",
