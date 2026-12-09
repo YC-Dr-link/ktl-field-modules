@@ -509,8 +509,34 @@ class ExamController:
     def search_devices(self, query: str) -> list[DeviceRecord]:
         return self._repo.search(query)
 
-    def update_serial(self, old_serial: str, new_serial: str) -> None:
-        self._repo.update_serial(old_serial, new_serial)
+    def equipment_detail(self, equipment_id: int) -> dict:
+        return self._repo.equipment_detail(equipment_id)
+
+    def find_equipment(self, sticker: str) -> dict | None:
+        return self._repo.find_equipment(sticker)
+
+    def search_equipment(self, query: str = "") -> list[dict]:
+        return self._repo.search_equipment(query)
+
+    def create_equipment(self, sticker: str | None = None, *, model: str = "", name: str = "") -> dict:
+        return self._repo.create_equipment(sticker, model=model, name=name)
+
+    def set_equipment_sticker(self, equipment_id: int, sticker: str, *, expected: str | None,
+                              expected_revision: int) -> dict:
+        return self._repo.set_equipment_sticker(equipment_id, sticker, expected=expected,
+                                                expected_revision=expected_revision)
+
+    def link_b3_equipment(self, equipment_id: int, b3_equipment_id: int, *, expected_serial: str,
+                          expected_sticker: str | None, expected_revision: int, expected_b3_revision: int) -> dict:
+        return self._repo.link_b3_equipment(equipment_id, b3_equipment_id, expected_serial=expected_serial,
+                                            expected_sticker=expected_sticker, expected_revision=expected_revision,
+                                            expected_b3_revision=expected_b3_revision)
+
+    def update_serial(self, old_serial: str, new_serial: str, *, equipment_id: int | None = None,
+                      expected_revision: int | None = None) -> None:
+        if equipment_id is None and expected_revision is None:
+            return self._repo.update_serial(old_serial, new_serial)
+        self._repo.update_serial(old_serial, new_serial, equipment_id=equipment_id, expected_revision=expected_revision)
 
     def list_model_specs(self) -> list[ModelSpec]:
         return self._repo.list_model_specs()
