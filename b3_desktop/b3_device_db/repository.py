@@ -131,6 +131,32 @@ def _chunk_table_sql(verdicts):
 
 
 _LCD_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS field_inspections (
+        visit_id TEXT PRIMARY KEY NOT NULL, equipment_id INTEGER NOT NULL REFERENCES field_equipment(id))""",
+    """CREATE TABLE IF NOT EXISTS field_inspection_versions (
+        visit_id TEXT NOT NULL REFERENCES field_inspections(visit_id), version INTEGER NOT NULL,
+        state TEXT NOT NULL CHECK(state IN ('draft','confirmed')), exam_date TEXT,
+        snapshot TEXT NOT NULL, request_key TEXT NOT NULL, request_hash TEXT NOT NULL,
+        PRIMARY KEY(visit_id,version), UNIQUE(visit_id,request_key))""",
+    """CREATE VIEW IF NOT EXISTS field_latest_versions AS SELECT v.* FROM field_inspection_versions v
+       WHERE NOT EXISTS (SELECT 1 FROM field_inspection_versions newer
+                         WHERE newer.visit_id=v.visit_id AND newer.version>v.version)""",
+    """CREATE TABLE IF NOT EXISTS field_exam_links (
+        visit_id TEXT PRIMARY KEY REFERENCES field_inspections(visit_id),
+        exam_log_id INTEGER NOT NULL UNIQUE REFERENCES exam_logs(id))""",
+    """CREATE VIEW IF NOT EXISTS field_date_sources AS
+        SELECT i.equipment_id,v.exam_date AS day,'inspection' AS source,i.visit_id AS ref,v.version
+        FROM field_latest_versions v JOIN field_inspections i USING(visit_id) WHERE v.state='confirmed'
+        UNION ALL SELECT p.equipment_id,j.value,'record',p.id,NULL
+        FROM field_record_pages p,json_each(p.dates_json) j
+        UNION ALL SELECT f.id,l.exam_date,'legacy_exam',l.id,NULL FROM field_equipment f
+        JOIN exam_logs l ON l.device_id=f.legacy_id WHERE NOT EXISTS
+        (SELECT 1 FROM field_exam_links k JOIN field_latest_versions v USING(visit_id)
+         WHERE k.exam_log_id=l.id AND v.state='confirmed')
+        UNION ALL SELECT f.id,old.day,'legacy_device',old.id,NULL FROM field_equipment f
+        JOIN (SELECT id,first_exam_date AS day FROM devices UNION SELECT id,last_exam_date FROM devices) old
+        ON old.id=f.legacy_id WHERE old.day IS NOT NULL AND NOT EXISTS
+        (SELECT 1 FROM exam_logs l WHERE l.device_id=old.id AND l.exam_date=old.day)""",
     """CREATE TABLE IF NOT EXISTS field_record_pages (
         id INTEGER PRIMARY KEY, file_sha TEXT NOT NULL, page_index INTEGER NOT NULL,
         equipment_id INTEGER NOT NULL REFERENCES field_equipment(id),
@@ -651,6 +677,93 @@ class SQLiteDeviceRepository:
         return self
 
     @_db_operation
+    def inspection_version(self, visit_id: str, version: int | None = None) -> dict:
+        row = self._db.execute("""SELECT i.equipment_id,v.* FROM field_inspection_versions v
+            JOIN field_inspections i USING(visit_id) WHERE visit_id=? AND (? IS NULL OR version=?)
+            ORDER BY version DESC LIMIT 1""", (visit_id, version, version)).fetchone()
+        if row is None:
+            raise DatabaseError("INSPECTION_NOT_FOUND", "Unknown inspection or revision")
+        result = dict(row)
+        result["snapshot"] = json.loads(row["snapshot"])
+        return result
+
+    @_db_operation
+    def save_inspection(self, equipment_id: int, visit_id: str, *, expected_version: int, request_key: str,
+                        state: str, exam_date: str | None, photos: Sequence[str], record_pages: Sequence[int],
+                        results: dict) -> dict:
+        """Compare-and-swap an immutable draft, confirmation or correction. A read is sufficient to re-export."""
+        if not (_nonblank(visit_id) and _nonblank(request_key) and _valid_sqlite_int(expected_version, lo=0)):
+            raise DatabaseError("INVALID_INSPECTION", "Supply stable visit and request IDs and expected version")
+        if state not in ("confirmed", "draft") or (exam_date is None and state == "confirmed"):
+            raise DatabaseError("INVALID_INSPECTION", "Confirmation requires an exam date")
+        if exam_date is not None:
+            exam_date = date.fromisoformat(exam_date).isoformat()
+        if (not isinstance(photos, (tuple, list)) or not all(_nonblank(p) for p in photos)
+                or not isinstance(record_pages, (tuple, list)) or not all(_valid_sqlite_int(p) for p in record_pages)
+                or not isinstance(results, dict)):
+            raise DatabaseError("INVALID_INSPECTION", "Invalid photo, page or value payload")
+        payload = {"photos": list(photos), "record_pages": list(record_pages), "results": results}
+        encoded = json.dumps([equipment_id, expected_version, state, exam_date, payload], allow_nan=False,
+                             ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        fingerprint = hashlib.sha256(encoded).hexdigest()
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            owner = self.equipment_detail(equipment_id)
+            replay = self._db.execute("SELECT version,request_hash FROM field_inspection_versions "
+                                      "WHERE visit_id=? AND request_key=?", (visit_id, request_key)).fetchone()
+            if replay:
+                if replay["request_hash"] != fingerprint:
+                    raise DatabaseError("REQUEST_CONFLICT", "Request key reused with different contents")
+                return self.inspection_version(visit_id, replay["version"])
+            self._db.execute("INSERT OR IGNORE INTO field_inspections VALUES(?,?)", (visit_id, equipment_id))
+            stored = self._db.execute("SELECT equipment_id FROM field_inspections WHERE visit_id=?", (visit_id,)).fetchone()
+            latest = self._db.execute("SELECT version,state FROM field_latest_versions WHERE visit_id=?", (visit_id,)).fetchone()
+            if stored[0] != equipment_id or expected_version != (latest["version"] if latest else 0):
+                raise DatabaseError("STALE_INSPECTION", "Reload the current revision")
+            if latest and latest["state"] == "confirmed" and state != "confirmed":
+                raise DatabaseError("INVALID_TRANSITION", "Correct a confirmation with a new confirmed revision")
+            log_id = results.get("b3_exam_log_id")
+            if log_id is not None:
+                if not _valid_sqlite_int(log_id) or not self._db.execute(
+                    "SELECT 1 FROM exam_logs WHERE id=? AND device_id=?", (log_id, owner["legacy_id"])
+                ).fetchone():
+                    raise DatabaseError("INVALID_EXAM_LINK", "Legacy exam belongs to another device or is missing")
+                self._db.execute("INSERT OR IGNORE INTO field_exam_links VALUES(?,?)", (visit_id, log_id))
+                if not self._db.execute("SELECT 1 FROM field_exam_links WHERE visit_id=? AND exam_log_id=?",
+                                        (visit_id, log_id)).fetchone():
+                    raise DatabaseError("EXAM_LINK_CONFLICT", "Legacy exam already linked")
+            for page in record_pages:
+                if not self._db.execute("SELECT 1 FROM field_record_pages WHERE id=? AND equipment_id=?",
+                                        (page, equipment_id)).fetchone():
+                    raise DatabaseError("INVALID_RECORD_LINK", "Record page belongs to another device or is missing")
+            payload["equipment"] = {k: owner[k] for k in ("sticker", "manufacturer_serial", "model", "name")}
+            payload["previous_exam"] = self.previous_inspection(equipment_id, exam_date, exclude_visit=visit_id)
+            version = expected_version + 1
+            self._db.execute("INSERT INTO field_inspection_versions VALUES(?,?,?,?,?,?,?)",
+                             (visit_id, version, state, exam_date, _json(payload), request_key, fingerprint))
+            return self.inspection_version(visit_id, version)
+
+    @_db_operation
+    def equipment_inspections(self, equipment_id: int) -> list[dict]:
+        self.equipment_detail(equipment_id)
+        return [dict(r) for r in self._db.execute("""SELECT v.visit_id,v.version,v.state,v.exam_date
+            FROM field_latest_versions v JOIN field_inspections i USING(visit_id)
+            WHERE i.equipment_id=? ORDER BY v.exam_date DESC,v.visit_id""", (equipment_id,))]
+
+    @_db_operation
+    def previous_inspection(self, equipment_id: int, exam_date: str | None, *, exclude_visit: str = "") -> dict:
+        self.equipment_detail(equipment_id)
+        candidates = [dict(r) for r in self._db.execute("""SELECT day AS date, source, ref AS id, version
+            FROM field_date_sources WHERE equipment_id=? AND (source!='inspection' OR ref!=?) ORDER BY day,source,ref""",
+            (equipment_id, exclude_visit))]
+        if exam_date is None:
+            return {"date": None, "needs_exam_date": True, "candidates": candidates}
+        cutoff = date.fromisoformat(exam_date).isoformat()
+        earlier = [v for v in candidates if v["date"] < cutoff]
+        day = max((v["date"] for v in earlier), default=None)
+        return {"date": day, "needs_exam_date": False, "candidates": [v for v in earlier if v["date"] == day]}
+
+    @_db_operation
     def record_candidates(self, serial: str) -> list[int]:
         return [row[0] for row in self._db.execute("""
             SELECT f.id FROM field_equipment f JOIN devices d ON d.id=f.legacy_id WHERE d.serial_no=?
@@ -703,8 +816,10 @@ class SQLiteDeviceRepository:
         return """SELECT f.id AS equipment_id, f.sticker, f.legacy_id, d.serial_no AS manufacturer_serial,
                   coalesce(nullif(f.model,''),d.model_code,'') AS model,
                   coalesce(nullif(f.name,''),d.device_name,'') AS name,
-                  d.last_exam_date AS recent_exam_date,
-                  EXISTS(SELECT 1 FROM lcd_drafts l WHERE l.serial_no=d.serial_no) AS has_draft
+                  (SELECT max(day) FROM field_date_sources WHERE equipment_id=f.id) AS recent_exam_date,
+                  (EXISTS(SELECT 1 FROM lcd_drafts l WHERE l.serial_no=d.serial_no)
+                   OR EXISTS(SELECT 1 FROM field_latest_versions v JOIN field_inspections i USING(visit_id)
+                             WHERE i.equipment_id=f.id AND v.state='draft')) AS has_draft
                   FROM field_equipment f LEFT JOIN devices d ON d.id=f.legacy_id"""
 
     @_db_operation

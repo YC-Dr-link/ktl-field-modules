@@ -249,3 +249,19 @@ not_record, needs_serial, needs_check, new_candidate, existing_candidate, alread
 이전 스캔과 구분해 보존합니다. `repo.equipment_record_pages(equipment_id)`는 등록된 쪽의 파일 해시,
 페이지 인덱스, 검수된 필드·날짜를 반환합니다. 재시도 때는 같은 내용의 파일을 사용합니다.
 
+## 검사 회차와 정정 · #35
+
+visit_id는 앱이 한 회차를 시작할 때 생성하는 안정 ID입니다. 날짜·제조번호·시험 묶음을 키로 사용하지 않습니다.
+
+    result = repo.save_inspection(equipment_id, visit_id, expected_version=0, request_key=request_id,
+                                  state="draft", exam_date=None, photos=[photo_id],
+                                  record_pages=[page_id], results={"values": ["1.23"]})
+    previous = repo.previous_inspection(equipment_id, "2026-01-01", exclude_visit=visit_id)
+
+확정 시 state="confirmed", 검사일, 직전 응답의 version과 새로운 request_key를 보냅니다.
+오늘 날짜 선택과 직접 입력은 동일한 ISO 날짜 인자입니다. 정정은 같은 visit_id의 새 confirmed 버전입니다.
+재시도는 같은 본문과 키를 유지합니다. 다른 내용 재사용은 REQUEST_CONFLICT, 오래된 버전은 STALE_INSPECTION입니다.
+equipment_inspections(id)는 최신 회차 목록, inspection_version(visit_id, version)은 당시 장비·직전일 후보·
+페이지 ID·사진 ID·결과 스냅샷입니다. 재출력에는 저장된 버전을 읽습니다. 기존 CSV 작성기는 그대로 사용합니다.
+previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후보를 반환합니다. 기준일이 비면 선택 전 상태입니다.
+
