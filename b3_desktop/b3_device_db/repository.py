@@ -726,7 +726,7 @@ class SQLiteDeviceRepository:
         if not serial:
             raise DatabaseError("INVALID_SERIAL", "Confirm the serial before linking")
         fields = asdict(record)
-        del fields["edit_equipment_id"], fields["edit_revision"]
+        del fields["edit_equipment_id"], fields["edit_revision"], fields["edit_origin"]
         try:
             dates = sorted({date.fromisoformat(day).isoformat() for day in confirmed_dates})
         except (TypeError, ValueError) as exc:
@@ -764,8 +764,12 @@ class SQLiteDeviceRepository:
                   coalesce(d.serial_no,f.record_serial) AS manufacturer_serial,
                   (d.id IS NULL AND f.record_serial IS NULL AND EXISTS (
                       SELECT 1 FROM field_record_pages p WHERE p.equipment_id=f.id)) AS record_serial_conflict,
-                  coalesce(nullif(f.model,''),d.model_code,'') AS model,
-                  coalesce(nullif(f.name,''),d.device_name,'') AS name,
+                  coalesce(nullif(f.model,''),nullif(d.model_code,''),(SELECT json_extract(p.fields_json,'$.model_code')
+                      FROM field_record_pages p WHERE p.equipment_id=f.id AND trim(json_extract(p.fields_json,'$.model_code')) != ''
+                      ORDER BY p.id LIMIT 1),'') AS model,
+                  coalesce(nullif(f.name,''),nullif(d.device_name,''),(SELECT json_extract(p.fields_json,'$.device_name')
+                      FROM field_record_pages p WHERE p.equipment_id=f.id AND trim(json_extract(p.fields_json,'$.device_name')) != ''
+                      ORDER BY p.id LIMIT 1),'') AS name,
                   d.last_exam_date AS recent_exam_date,
                   EXISTS(SELECT 1 FROM lcd_drafts l WHERE l.serial_no=d.serial_no) AS has_draft
                   FROM (SELECT * FROM field_equipment WHERE merged_into IS NULL) f

@@ -122,6 +122,21 @@ def test_record_identity_change_invalidates_link_and_preserves_original_page(tmp
         assert merged["manufacturer_serial"]=="S" and ctl.record_candidates("S")==[eid]
 
 
+def test_tag_only_equipment_gets_missing_display_fields_from_earliest_confirmed_page(tmp_path):
+    from dataclasses import replace
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        ctl = ExamController(repo=repo,cropper=None,ocr=None,masker=None,vision=None,exporter=None)
+        eid = ctl.create_equipment("TAG",name="")["equipment_id"]
+        record = DeviceRecord("S","Model A","Name A","","","","")
+        ctl.confirm_record_page("1"*64,0,record,[],equipment_id=eid)
+        ctl.confirm_record_page("2"*64,0,replace(record,model_code="B",device_name="Name B"),[],equipment_id=eid)
+        assert (ctl.equipment_detail(eid)["model"],ctl.equipment_detail(eid)["name"]) == ("Model A","Name A")
+        assert ctl.search_equipment("Model A")[0]["equipment_id"]==eid
+        other = ctl.create_equipment("TAG2",model="Manual")["equipment_id"]
+        ctl.confirm_record_page("3"*64,0,replace(record,serial_no="T"),[],equipment_id=other)
+        assert ctl.equipment_detail(other)["model"]=="Manual" and ctl.equipment_detail(other)["name"]=="Name A"
+
+
 def test_page_lookup_overlapping_merge_observes_a_single_snapshot(tmp_path,monkeypatch):
     path=tmp_path/"db"
     rec=DeviceRecord("SER","M","name","","","","")
