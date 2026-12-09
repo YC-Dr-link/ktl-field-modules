@@ -101,3 +101,31 @@ def test_loaded_device_cannot_register_renamed_or_reused_serial(tmp_path):
         with pytest.raises(DatabaseError) as stale:
             ctl.confirm_device(hit, [])
         assert stale.value.code=="STALE_EQUIPMENT"
+
+
+def test_finalization_replay_snapshot_cannot_register_old_serial(tmp_path):
+    from dataclasses import replace
+    from b3_controller import ExamController
+    from test_lcd_db import finalize, SERIAL
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        ctl = ExamController(repo=repo,cropper=None,ocr=None,masker=None,vision=None,exporter=None)
+        ctl.confirm_device(DeviceRecord(SERIAL,"M","name","then","","",""), [])
+        device_id = repo.get_device_id(SERIAL)
+        log, previous, _ = finalize(repo,expected_device_id=device_id)
+        same, repeated_previous, frozen = finalize(repo,expected_device_id=device_id)
+        assert (same,repeated_previous,frozen.maker) == (log,previous,"then")
+        ctl.update_serial(SERIAL,"X")
+        with pytest.raises(DatabaseError) as stale:
+            ctl.confirm_device(replace(frozen,maker="later"), [])
+        assert stale.value.code=="STALE_EQUIPMENT" and repo.get_by_serial(SERIAL) is None
+
+
+def test_stale_metadata_only_request_cannot_replace_a_newer_maker(tmp_path):
+    from dataclasses import replace
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        old = repo.register_device(DeviceRecord("S","M","N","A","","",""), [])
+        repo.register_device(replace(old,maker="B"), [])
+        assert repo.register_device(old,["2024-05-20"]).maker=="B"
+        with pytest.raises(DatabaseError) as stale:
+            repo.register_device(replace(old,maker="C"), [])
+        assert stale.value.code=="STALE_EQUIPMENT"
