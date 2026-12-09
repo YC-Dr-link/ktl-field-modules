@@ -237,7 +237,10 @@ UI는 기존 ExamController(아래 ctl) 인스턴스를 공유합니다.
 확인 당시의 번호가 바뀌었거나 두 행에 서로 다른 스티커 또는 B3 장비가 있으면 처리를 중단합니다.
 UI는 상세 조회의 identity_revision을 수정 요청의 expected_revision에 함께 보내야 합니다.
 기존 장비의 기기정보 편집은 prepare_session/search_devices로 받은 DeviceRecord의 edit_equipment_id와
-edit_revision을 유지한 채 confirm_device로 저장합니다. dataclasses.replace는 두 값을 보존합니다.
+edit_revision 및 edit_origin을 유지한 채 confirm_device로 저장합니다. dataclasses.replace는 이 값을 보존합니다.
+같은 장비에서 제조사 등 메타데이터가 바뀐 후 옛 조회본으로 날짜만 추가하면 최신 메타데이터를 보존합니다.
+두 편집이 서로 다른 메타데이터 변경을 요청하면 STALE_EQUIPMENT입니다. 재시도·대기 내보내기의
+동결 DeviceRecord는 edit_revision=0인 읽기 전용입니다. 편집 시 장비를 다시 조회합니다.
 편집 도중 제조번호가 변경되거나 장비가 연결되면 STALE_EQUIPMENT를 반환합니다. 두 값이 없는
 새 DeviceRecord는 새 기록부에서 직접 입력한 등록 자료로 처리합니다.
 연결 시 상대 행의 expected_b3_revision도 전달합니다. A→B→A 뒤 늦게 도착한 요청은
