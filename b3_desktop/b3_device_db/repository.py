@@ -642,6 +642,8 @@ class SQLiteDeviceRepository:
                     self._db.execute(_chunk_table_sql((*_GATE_VERDICTS, *retained)))
                 for statement in _LCD_SCHEMA:
                     self._db.execute(statement)
+                if "merged_into" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_equipment)")}:
+                    self._db.execute("ALTER TABLE field_equipment ADD COLUMN merged_into INTEGER REFERENCES field_equipment(id)")
                 chunk_columns = [row['name'] for row in self._db.execute('PRAGMA table_info(exam_chunk_readings)')]
                 if 'review_source' not in chunk_columns:
                     self._db.execute("""ALTER TABLE exam_chunk_readings ADD COLUMN review_source TEXT
@@ -777,7 +779,7 @@ class SQLiteDeviceRepository:
 
     @_db_operation
     def equipment_record_pages(self, equipment_id: int) -> list[dict]:
-        self.equipment_detail(equipment_id)
+        equipment_id = self._canonical_equipment_id(equipment_id)
         return [dict(row) for row in self._db.execute(
             "SELECT * FROM field_record_pages WHERE equipment_id=? ORDER BY id", (equipment_id,))]
 
@@ -796,10 +798,14 @@ class SQLiteDeviceRepository:
             raise DatabaseError("INVALID_RECORD_DATE", "Expected confirmed ISO dates") from exc
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
+            if equipment_id is not None:
+                equipment_id = self._canonical_equipment_id(equipment_id)
             prior = self.imported_record_page(file_sha, page_index)
             if prior:
                 if prior["serial"] != serial or equipment_id not in (None, prior["equipment_id"]):
                     raise DatabaseError("PAGE_CONFLICT", "Page already linked to a different device")
+                if json.loads(prior["fields_json"]) != asdict(record) or json.loads(prior["dates_json"]) != dates:
+                    raise DatabaseError("PAGE_REVISION_CONFLICT", "Reviewed page contents changed; reload the saved page")
                 return prior
             if equipment_id is None:
                 if self.record_candidates(serial):
@@ -813,18 +819,49 @@ class SQLiteDeviceRepository:
             return self.imported_record_page(file_sha, page_index)
 
     def _equipment_rows(self):
-        return """SELECT f.id AS equipment_id, f.sticker, f.legacy_id, d.serial_no AS manufacturer_serial,
+        return """SELECT f.id AS equipment_id, f.sticker, f.legacy_id,
+                  coalesce(d.serial_no,(SELECT CASE WHEN count(DISTINCT p.serial)=1 THEN min(p.serial) END
+                      FROM field_record_pages p WHERE p.equipment_id=f.id)) AS manufacturer_serial,
                   coalesce(nullif(f.model,''),d.model_code,'') AS model,
                   coalesce(nullif(f.name,''),d.device_name,'') AS name,
                   (SELECT max(day) FROM field_date_sources WHERE equipment_id=f.id) AS recent_exam_date,
                   (EXISTS(SELECT 1 FROM lcd_drafts l WHERE l.serial_no=d.serial_no)
                    OR EXISTS(SELECT 1 FROM field_latest_versions v JOIN field_inspections i USING(visit_id)
                              WHERE i.equipment_id=f.id AND v.state='draft')) AS has_draft
-                  FROM field_equipment f LEFT JOIN devices d ON d.id=f.legacy_id"""
+                  FROM (SELECT * FROM field_equipment WHERE merged_into IS NULL) f
+                  LEFT JOIN devices d ON d.id=f.legacy_id"""
+
+    def _canonical_equipment_id(self, equipment_id):
+        row = self._db.execute("SELECT coalesce(merged_into,id) FROM field_equipment WHERE id=?",
+                               (equipment_id,)).fetchone()
+        if row is None:
+            raise DatabaseError("EQUIPMENT_NOT_FOUND", "Unknown equipment ID")
+        return row[0]
+
+    @_db_operation
+    def link_b3_equipment(self, equipment_id: int, b3_equipment_id: int, *,
+                          expected_serial: str, expected_sticker: str | None) -> dict:
+        """Manually confirm a local row and a B3-backed row refer to one physical device."""
+        with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            keep = self.equipment_detail(equipment_id)
+            source = self.equipment_detail(b3_equipment_id)
+            if (keep["sticker"] != expected_sticker or not source["legacy_id"]
+                    or source["manufacturer_serial"] != expected_serial):
+                raise DatabaseError("STALE_EQUIPMENT", "Reload both equipment records before linking")
+            target_id, old_id = keep["equipment_id"], source["equipment_id"]
+            if target_id == old_id:
+                return keep
+            if keep["legacy_id"] is not None or source["sticker"] is not None:
+                raise DatabaseError("EQUIPMENT_LINK_CONFLICT", "Resolve conflicting device identities first")
+            self._db.execute("UPDATE field_equipment SET legacy_id=NULL,merged_into=? WHERE id=?", (target_id, old_id))
+            self._db.execute("UPDATE field_equipment SET legacy_id=? WHERE id=?", (source["legacy_id"], target_id))
+            self._db.execute("UPDATE field_record_pages SET equipment_id=? WHERE equipment_id=?", (target_id, old_id))
+            return self.equipment_detail(target_id)
 
     @_db_operation
     def equipment_detail(self, equipment_id: int) -> dict:
-        row = self._db.execute(self._equipment_rows() + " WHERE f.id=?", (equipment_id,)).fetchone()
+        row = self._db.execute(self._equipment_rows() + " WHERE f.id=?", (self._canonical_equipment_id(equipment_id),)).fetchone()
         if row is None:
             raise DatabaseError("EQUIPMENT_NOT_FOUND", "Unknown equipment ID")
         return dict(row)
@@ -842,7 +879,9 @@ class SQLiteDeviceRepository:
         key = _valid_utf8_str(query).strip()
         rows = self._db.execute("SELECT * FROM (" + self._equipment_rows() + """)
             WHERE instr(coalesce(sticker,''),?) OR instr(coalesce(manufacturer_serial,''),?)
-               OR instr(model,?) OR instr(name,?) OR ?='' ORDER BY equipment_id""", (key,) * 5)
+               OR instr(model,?) OR instr(name,?) OR equipment_id IN
+               (SELECT p.equipment_id FROM field_record_pages p WHERE instr(p.serial,?))
+               OR ?='' ORDER BY equipment_id""", (key,) * 6)
         return [dict(row) for row in rows]
 
     @_db_operation
@@ -865,6 +904,7 @@ class SQLiteDeviceRepository:
         if not key:
             raise DatabaseError("MISSING_STICKER", "Enter the equipment sticker number")
         with self._db:
+            equipment_id = self._canonical_equipment_id(equipment_id)
             try:
                 changed = self._db.execute("UPDATE field_equipment SET sticker=? WHERE id=? AND sticker IS ?",
                                            (key, equipment_id, expected))
