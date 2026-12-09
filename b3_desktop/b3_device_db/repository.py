@@ -443,10 +443,28 @@ def _prefer_company(rows, maker):
     return [row for row, score in zip(rows, scores) if score == highest]
 
 
+_DEVICE_METADATA = ("model_code","device_name","maker","approval_no","approval_date","acquisition_date","extra_fields")
+
+
+def _metadata_digest(record):
+    raw = json.dumps([getattr(record, k) for k in _DEVICE_METADATA], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _editable_record(record):
+    return replace(record, edit_origin=(_metadata_digest(record), record.first_exam_date, record.last_exam_date))
+
+
+def _historical_record(raw, fallback=None):
+    # Old snapshots have no edit provenance. Replays are for output, never for registration.
+    record = DeviceRecord(**raw) if raw is not None else _record(fallback)
+    return replace(record, edit_revision=0, edit_origin=None)
+
+
 def _record(row):
     fields = {field: row[field] for field in DeviceRecord.__dataclass_fields__ if field in row.keys()}
     extra = row["extra_fields_json"]
-    return DeviceRecord(**fields, extra_fields=json.loads(extra) if extra is not None else None)
+    return _editable_record(DeviceRecord(**fields, extra_fields=json.loads(extra) if extra is not None else None))
 
 
 def _spec(row):
@@ -894,7 +912,7 @@ class SQLiteDeviceRepository:
         if not serial:
             raise DatabaseError("INVALID_SERIAL", "Confirm the serial before linking")
         fields = asdict(record)
-        del fields["edit_equipment_id"], fields["edit_revision"]
+        del fields["edit_equipment_id"], fields["edit_revision"], fields["edit_origin"]
         try:
             dates = sorted({date.fromisoformat(day).isoformat() for day in confirmed_dates})
         except (TypeError, ValueError) as exc:
@@ -932,8 +950,12 @@ class SQLiteDeviceRepository:
                   coalesce(d.serial_no,f.record_serial) AS manufacturer_serial,
                   (d.id IS NULL AND f.record_serial IS NULL AND EXISTS (
                       SELECT 1 FROM field_record_pages p WHERE p.equipment_id=f.id)) AS record_serial_conflict,
-                  coalesce(nullif(f.model,''),d.model_code,'') AS model,
-                  coalesce(nullif(f.name,''),d.device_name,'') AS name,
+                  coalesce(nullif(f.model,''),nullif(d.model_code,''),(SELECT json_extract(p.fields_json,'$.model_code')
+                      FROM field_record_pages p WHERE p.equipment_id=f.id AND trim(json_extract(p.fields_json,'$.model_code')) != ''
+                      ORDER BY p.id LIMIT 1),'') AS model,
+                  coalesce(nullif(f.name,''),nullif(d.device_name,''),(SELECT json_extract(p.fields_json,'$.device_name')
+                      FROM field_record_pages p WHERE p.equipment_id=f.id AND trim(json_extract(p.fields_json,'$.device_name')) != ''
+                      ORDER BY p.id LIMIT 1),'') AS name,
                   (SELECT max(day) FROM field_all_date_sources WHERE equipment_id=f.id) AS recent_exam_date,
                   (EXISTS(SELECT 1 FROM lcd_drafts l WHERE l.serial_no=d.serial_no)
                    OR EXISTS(SELECT 1 FROM field_latest_versions v JOIN field_inspections i USING(visit_id)
@@ -1339,6 +1361,7 @@ class SQLiteDeviceRepository:
             raise DatabaseError("INVALID_RECORD", "일련번호와 모델명이 필요함")
         data = asdict(record)
         edit_id, edit_revision = data.pop("edit_equipment_id"), data.pop("edit_revision")
+        origin = data.pop("edit_origin")
         extra = data.pop("extra_fields")
         if (extra is not None and not _string_map(extra)) or not isinstance(past_dates, (tuple, list)):
             raise DatabaseError("INVALID_RECORD", "잘못된 기기 필드")
@@ -1365,6 +1388,18 @@ class SQLiteDeviceRepository:
                                             (edit_id, edit_revision)).fetchone())
                 if not current or (prior is not None and prior["edit_equipment_id"] != edit_id):
                     raise DatabaseError("STALE_EQUIPMENT", "Reload equipment before saving its details")
+                if prior is not None:
+                    saved = _record(prior)
+                    current_metadata = saved.edit_origin[0]
+                    offered_metadata = _metadata_digest(record)
+                    if offered_metadata != current_metadata and (not origin or origin[0] != current_metadata):
+                        if not origin or offered_metadata != origin[0]:
+                            raise DatabaseError("STALE_EQUIPMENT", "Reload equipment before changing its metadata")
+                        # A date-only edit from a stale form must preserve newer master data.
+                        for name in _DEVICE_METADATA:
+                            if name != "extra_fields":
+                                data[name] = prior[name]
+                        data["extra_fields_json"] = prior["extra_fields_json"]
             if prior is not None and prior["is_registered"] and not overwrite_existing:
                 return self._record_for_exam(prior,None), False
             known = self._record_for_exam(prior, None) if prior else None
@@ -1512,7 +1547,7 @@ class SQLiteDeviceRepository:
             if saved is not None:
                 if digest != saved["request_sha256"]:
                     raise DatabaseError("RETRY_KEY_CONFLICT", "같은 재시도 식별자에 다른 검사 내용이 전달되었습니다.")
-                return [DeviceRecord(**r) if r is not None else None for r in json.loads(saved["records_json"])]
+                return [_historical_record(r) if r is not None else None for r in json.loads(saved["records_json"])]
 
         # Freeze all previous dates before updating even the first device.
         records = [self._device_by_serial(exam.serial_no.strip(), exam.exam_date) for exam in exams]
@@ -1672,7 +1707,7 @@ class SQLiteDeviceRepository:
         if row["export_state"] != "export_pending":
             return None
         snap = json.loads(row["export_snapshot_json"] or "{}")
-        device = DeviceRecord(**snap["record"]) if "record" in snap else _record(row)
+        device = _historical_record(snap.get("record"), row)
         previous = _export_previous_date(snap, export_last_exam_date_override)
         hashes = json.loads(row["sha256_json"])
         values = snap.get("final_values")
@@ -1808,7 +1843,7 @@ class SQLiteDeviceRepository:
                         or list(sha256_by_name.values()) != snap.get("sha256_list", list(hashes.values()))):
                     raise DatabaseError("SESSION_CONFLICT", "동일 세션 UUID에 다른 판독 결과 확정 불가")
                 previous = _export_previous_date(snap, export_last_exam_date_override)
-                record = DeviceRecord(**snap["record"]) if "record" in snap else _record(device)
+                record = _historical_record(snap.get("record"), device)
                 return existing["id"], previous, record
 
             draft = self._draft_header(session)

@@ -144,6 +144,7 @@ class DeviceRecord:
     extra_fields: dict[str, str] | None = None
     edit_equipment_id: int | None = field(default=None, kw_only=True, compare=False, repr=False)
     edit_revision: int | None = field(default=None, kw_only=True, compare=False, repr=False)
+    edit_origin: tuple[str, str | None, str | None] | None = field(default=None, kw_only=True, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
