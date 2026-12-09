@@ -88,3 +88,23 @@ def test_new_multi_page_scan_proposes_without_writing_device(tmp_path):
         assert remaining[0]["file_sha"] == original["file_sha"]
         with pytest.raises(Exception, match="changed document"):
             svc.preview_record_page(path, 1, confirmed_serial="REVIEWED", expected_sha=original["file_sha"])
+
+
+def test_page_lookup_overlapping_merge_observes_a_single_snapshot(tmp_path,monkeypatch):
+    path=tmp_path/"db"
+    rec=DeviceRecord("SER","M","name","","","","")
+    with SQLiteDeviceRepository(path) as reader, SQLiteDeviceRepository(path) as writer:
+        target=reader.create_equipment("T")["equipment_id"]
+        reader.register_device(rec,[])
+        source=reader.search_equipment("SER")[0]["equipment_id"]
+        reader.confirm_record_page("a"*64,0,rec,[],equipment_id=target)
+        old=reader.confirm_record_page("b"*64,0,rec,[],equipment_id=source)
+        canonical=reader._canonical_equipment_id
+        def during_lookup(i):
+            found=canonical(i)
+            writer.link_b3_equipment(target,source,expected_serial="SER",expected_sticker="T")
+            return found
+        with monkeypatch.context() as ctx:
+            ctx.setattr(reader,"_canonical_equipment_id",during_lookup)
+            assert reader.equipment_record_pages(source)==[old]
+        assert len(reader.equipment_record_pages(source))==2

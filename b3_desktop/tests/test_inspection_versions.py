@@ -108,3 +108,84 @@ def test_draft_does_not_hide_legacy_and_linked_export_inherits_original_row(tmp_
         with ctl.export_inspection_versions([("v",2)],tmp_path/"out.csv").open(encoding="utf-8-sig",newline="") as f:
             row,=csv.reader(f)
             assert row[:2]==["synthetic.png","REQ-17"] and row[-1]=="3"
+
+def test_first_log_confirmation_freezes_origin_over_unlinked_draft(tmp_path):
+    import csv
+    from test_lcd_db import CHUNK,SERIAL,finalize
+    from b3_cropper.contracts import DeviceRecord
+    from b3_controller import ExamController
+    from b3_exporter import CsvTxtExporter
+    from dataclasses import replace
+    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+        repo.register_device(DeviceRecord(SERIAL,"M","N","Maker","NO","",""),["2024-01-10"])
+        eid=repo.search_equipment(SERIAL)[0]["equipment_id"]
+        visit=dict(equipment_id=eid,visit_id="v",expected_version=0,request_key="draft",state="draft",
+                   exam_date=None,photos=["photo"],record_pages=[],results={"values":["3"],"photo_first":"draft.png"})
+        repo.save_inspection(**visit)
+        log,_,_=finalize(repo,exam_date="2024-03-01",chunks=(replace(CHUNK,final_value="4"),),
+                         formatted_values=("4",),photo_first="final.png")
+        repo.confirm_record_page("a"*64,0,DeviceRecord(SERIAL,"M","N","Other","DIFF","",""),
+                                 ["2024-02-20"],equipment_id=eid)
+        frozen=repo.save_inspection(**dict(visit,expected_version=1,request_key="link",state="confirmed",
+                                exam_date="2024-03-01",results={"b3_exam_log_id":log}))["snapshot"]
+        assert frozen["previous_exam"]["date"]=="2024-02-20"
+        ctl=ExamController(cropper=None,ocr=None,repo=repo,masker=None,vision=None,exporter=CsvTxtExporter())
+        with ctl.export_inspection_versions([("v",2)],tmp_path/"out.csv").open(encoding="utf-8-sig",newline="") as f:
+            assert next(csv.reader(f))==["final.png","2024-01-10","NO","Maker",SERIAL,"4"]
+
+
+def test_metadata_edit_after_correction_does_not_restore_superseded_dates(tmp_path):
+    from dataclasses import replace
+    from test_lcd_db import SERIAL,finalize
+    path=tmp_path/"db"
+    with SQLiteDeviceRepository(path) as repo:
+        log,_,_=finalize(repo)
+        eid=repo.search_equipment(SERIAL)[0]["equipment_id"]
+        repo.save_inspection(eid,"v",expected_version=0,request_key="first",state="confirmed",
+                             exam_date="2024-02-01",photos=[],record_pages=[],results={"b3_exam_log_id":log})
+        corrected=repo.get_by_serial(SERIAL)
+        assert corrected.first_exam_date==corrected.last_exam_date=="2024-02-01"
+        repo.register_device(replace(corrected,maker="new"),[])
+        repo.save_inspection(eid,"v",expected_version=1,request_key="second",state="confirmed",
+                             exam_date="2024-01-01",photos=[],record_pages=[],results={})
+    with SQLiteDeviceRepository(path) as repo:
+        assert repo.get_by_serial(SERIAL).first_exam_date==repo.previous_inspection(eid,"2024-03-01")["date"]=="2024-01-01"
+
+
+def test_sticker_only_export_leaves_unverified_manufacturer_serial_blank(tmp_path):
+    import csv
+    from b3_controller import ExamController
+    from b3_exporter import CsvTxtExporter
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        eid=repo.create_equipment("TAG-ONLY")["equipment_id"]
+        repo.save_inspection(eid,"v",expected_version=0,request_key="k",state="confirmed",exam_date="2024-01-01",
+                             photos=["one"],record_pages=[],results={"values":["4"],"photo_first":"one"})
+        ctl=ExamController(cropper=None,ocr=None,repo=repo,masker=None,vision=None,exporter=CsvTxtExporter())
+        with ctl.export_inspection_versions([("v",1)],tmp_path/"out.csv").open(encoding="utf-8-sig",newline="") as f:
+            row,=csv.reader(f)
+            assert row[4]=="" and row[-1]=="4"
+
+
+def test_general_photo_reexport_preserves_original_override(tmp_path):
+    from b3_cropper.contracts import ConfirmedPhotoExam,DeviceRecord
+    from b3_controller import ControllerError,ExamController
+    from b3_exporter import CsvTxtExporter
+    import csv
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        repo.register_device(DeviceRecord("SER","M","N","Maker","NO","",""),[])
+        exam=ConfirmedPhotoExam("SER","2024-03-01","first.png",("4",),{"first.png":"abc"},"REQ-17",())
+        repo.export_photo_batch([exam],lambda rows:tmp_path/"original.csv",retry_key="one")
+        eid=repo.search_equipment("SER")[0]["equipment_id"]; log=repo.equipment_inspections(eid)[0]["b3_exam_log_id"]
+        data=dict(expected_version=0,request_key="link",state="confirmed",exam_date="2024-03-01",
+                  photos=[],record_pages=[],results={"b3_exam_log_id":log})
+        repo.save_inspection(eid,"v",**data)
+        ctl=ExamController(cropper=None,ocr=None,repo=repo,masker=None,vision=None,exporter=CsvTxtExporter())
+        with ctl.export_inspection_versions([("v",1)],tmp_path/"out.csv").open(encoding="utf-8-sig",newline="") as f:
+            assert next(csv.reader(f))==["first.png","REQ-17","NO","Maker","SER","4"]
+        # Old general photo rows lack immutable export metadata. Bind for search only.
+        with repo._db:
+            repo._db.execute("UPDATE exam_logs SET export_snapshot_json=NULL WHERE id=?",(log,))
+        repo.save_inspection(eid,"v",**dict(data,expected_version=1,request_key="new"))
+        with pytest.raises(ControllerError) as error:
+            ctl.export_inspection_versions([("v",2)],tmp_path/"unsafe.csv")
+        assert error.value.code=="MISSING_EXPORT_SNAPSHOT"
