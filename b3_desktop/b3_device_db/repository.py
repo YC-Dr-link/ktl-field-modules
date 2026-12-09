@@ -1078,11 +1078,13 @@ class SQLiteDeviceRepository:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             prior = self._device_row(data["serial_no"])
-            if (edit_id is not None or edit_revision is not None) and (
-                not _valid_sqlite_int(edit_id) or not _valid_sqlite_int(edit_revision) or prior is None
-                or (edit_id, edit_revision) != (prior["edit_equipment_id"], prior["edit_revision"])
-            ):
-                raise DatabaseError("STALE_EQUIPMENT", "Reload equipment before saving its details")
+            if edit_id is not None or edit_revision is not None:
+                # A current record may be copied under a new serial. A stale record cannot recreate its old serial.
+                current = (_valid_sqlite_int(edit_id) and _valid_sqlite_int(edit_revision) and
+                           self._db.execute("SELECT 1 FROM field_editable_devices WHERE edit_equipment_id=? AND edit_revision=?",
+                                            (edit_id, edit_revision)).fetchone())
+                if not current or (prior is not None and prior["edit_equipment_id"] != edit_id):
+                    raise DatabaseError("STALE_EQUIPMENT", "Reload equipment before saving its details")
             if prior is not None and prior["is_registered"] and not overwrite_existing:
                 return _record(prior), False
             prior_dates = (prior["first_exam_date"], prior["last_exam_date"]) if prior else ()
