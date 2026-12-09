@@ -189,3 +189,28 @@ def test_general_photo_reexport_preserves_original_override(tmp_path):
         with pytest.raises(ControllerError) as error:
             ctl.export_inspection_versions([("v",2)],tmp_path/"unsafe.csv")
         assert error.value.code=="MISSING_EXPORT_SNAPSHOT"
+
+
+def test_old_device_edit_and_retry_cannot_revive_discarded_revision_date(tmp_path):
+    from dataclasses import replace
+    from b3_controller import ExamController
+    from b3_cropper.contracts import DeviceRecord
+    path=tmp_path/"db"
+    with SQLiteDeviceRepository(path) as repo:
+        ctl=ExamController(cropper=None,ocr=None,repo=repo,masker=None,vision=None,exporter=None)
+        repo.register_device(DeviceRecord("SER","M","N","","","",""),[])
+        eid=ctl.search_equipment("SER")[0]["equipment_id"]
+        base=dict(expected_version=0,request_key="one",state="confirmed",exam_date="2024-05-20",
+                  photos=[],record_pages=[],results={"photo_first":"file.png","values":["3"]})
+        ctl.save_inspection(eid,"v",**base)
+        stale_metadata=replace(ctl.prepare_session("SER")[0],maker="updated")
+        ctl.save_inspection(eid,"v",**dict(base,expected_version=1,request_key="two",exam_date="2024-05-10"))
+        for _ in range(2):
+            updated=ctl.confirm_device(stale_metadata,[])
+            assert updated.first_exam_date==updated.last_exam_date=="2024-05-10"
+        assert repo.ensure_device("SER")==ctl.resolve_exam_target("SER").record==updated
+        assert ctl.inspection_version("v")["version"]==2 and len(ctl.equipment_inspections(eid))==1
+        assert ctl.previous_inspection(eid,"2024-06-01")["date"]=="2024-05-10"
+        assert repo._db.execute("SELECT count(*) FROM field_registered_dates WHERE day='2024-05-20'").fetchone()[0]==0
+        ctl.confirm_device(stale_metadata,["2024-05-20"])  # an independent, explicitly confirmed observation
+        assert ctl.previous_inspection(eid,"2024-06-01")["date"]=="2024-05-20"

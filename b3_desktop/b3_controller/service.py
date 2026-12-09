@@ -651,6 +651,24 @@ class ExamController:
             by_index[index] = (raw, convert)
         return day, tuple(self._exporter.format_value(*by_index[index]) for index in range(count))
 
+    def save_inspection(self, equipment_id: int, visit_id: str, *, expected_version: int, request_key: str,
+                        state: str, exam_date: str | None, photos: Sequence[str], record_pages: Sequence[int],
+                        results: dict) -> dict:
+        return cast(InspectionVersionReader,self._repo).save_inspection(
+            equipment_id,visit_id,expected_version=expected_version,request_key=request_key,state=state,
+            exam_date=exam_date,photos=photos,record_pages=record_pages,results=results)
+
+    def inspection_version(self, visit_id: str, version: int | None = None) -> dict:
+        return cast(InspectionVersionReader,self._repo).inspection_version(visit_id,version)
+
+    def equipment_inspections(self, equipment_id: int) -> list[dict]:
+        return cast(InspectionVersionReader,self._repo).equipment_inspections(equipment_id)
+
+    def previous_inspection(self, equipment_id: int, exam_date: str | None, *, exclude_visit: str = "",
+                            exclude_b3_exam_log_id: int | None = None) -> dict:
+        return cast(InspectionVersionReader,self._repo).previous_inspection(
+            equipment_id,exam_date,exclude_visit=exclude_visit,exclude_b3_exam_log_id=exclude_b3_exam_log_id)
+
     def export_inspection_versions(
         self, selections: Sequence[tuple[str, int]], out_path: str | Path, *,
         fmt: Literal["csv", "txt"] = "csv", encoding: Literal["utf-8-sig", "cp949"] = "utf-8-sig",

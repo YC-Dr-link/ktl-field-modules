@@ -270,10 +270,10 @@ not_record, needs_serial, needs_check, new_candidate, existing_candidate, alread
 
 visit_id는 앱이 한 회차를 시작할 때 생성하는 안정 ID입니다. 날짜·제조번호·시험 묶음을 키로 사용하지 않습니다.
 
-    result = repo.save_inspection(equipment_id, visit_id, expected_version=0, request_key=request_id,
+    result = controller.save_inspection(equipment_id, visit_id, expected_version=0, request_key=request_id,
                                   state="draft", exam_date=None, photos=[photo_id],
                                   record_pages=[page_id], results={"values": ["1.23"]})
-    previous = repo.previous_inspection(equipment_id, "2026-01-01", exclude_visit=visit_id)
+    previous = controller.previous_inspection(equipment_id, "2026-01-01", exclude_visit=visit_id)
 
 확정 시 state="confirmed", 검사일, 직전 응답의 version과 새로운 request_key를 보냅니다.
 오늘 날짜 선택과 직접 입력은 동일한 ISO 날짜 인자입니다. 정정은 같은 visit_id의 새 confirmed 버전입니다.
@@ -294,3 +294,5 @@ previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후
 승격 시 구 DB에 아직 남은 최초·최근일과 새 등록 시 확인 날짜를 별도로 보존합니다. 이미 소실된 중간 날짜는 추정하지 않습니다. 최초 연결 미리보기에서 exclude_b3_exam_log_id로 같은 B3 검사를 뺄 수 있습니다. 연결된 초안과 기존 확정 로그는 함께 표시하고, 새 버전을 확정한 뒤에만 중복 행을 숨깁니다. 연결한 B3 로그의 저장된 첫 사진·값·직전 대체값을 재출력에 사용합니다. 과거 회차에 제조사·승인번호의 스냅샷이 없는 경우 MISSING_EXPORT_SNAPSHOT입니다. 기존 저수준 review_mode=None 호출의 날짜 계약은 유지하며 화면의 신규 검사 확정은 기준일보다 앞선 이력만 사용합니다.
 
 회차 CSV의 제조번호 열은 확인한 제조번호만 담습니다. 스티커만 확인했다면 빈칸입니다. B3 로그에 최초 연결·확정 시, 명시한 정정값이 없으면 미연결 초안보다 원본 출력 스냅샷의 첫 사진과 값이 우선합니다. 동결한 출력 둘째 열(대체값 또는 당시에 선택한 직전일)은 현재 계산한 직전 검사일과 별도이며 명시적 정정은 results.previous_override로 보냅니다. 낮은 수준의 record_exam 등록과 일반 사진 배치도 원본 출력 메타데이터를 보존합니다. 원래 메타데이터가 없는 구 로그는 연결·조회할 수 있지만, 당시 CSV를 재현할 근거가 없으면 MISSING_EXPORT_SNAPSHOT입니다. 장비의 최초·최근일은 정정된 출처 기준이고, 단순 기기 정보 수정은 그 날짜를 또 하나의 독립 검사로 등록하지 않습니다. 날짜를 별도로 확인한 경우 past_dates로 전달합니다.
+
+이력에 확정 버전이 있는 장비의 기기정보 재저장은 캐시된 최초·최근일을 독립 검사일로 승격하지 않습니다. 사람이 별도로 확인한 날짜는 confirm_device의 past_dates로 명시합니다. UI는 controller의 equipment_inspections, inspection_version, previous_inspection, save_inspection, export_inspection_versions를 사용합니다.

@@ -1138,7 +1138,7 @@ class SQLiteDeviceRepository:
             raise DatabaseError("INVALID_RECORD", "일련번호가 비어 있음")
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
-            return _record(self._ensure_device_row(serial_no.strip(), default_model_code))
+            return self._record_for_exam(self._ensure_device_row(serial_no.strip(), default_model_code), None)
 
     @_db_operation
     def list_serial_templates(self, serial_no: str) -> list[TemplateSpec]:
@@ -1249,7 +1249,7 @@ class SQLiteDeviceRepository:
             return record, next(s for s in specs if s.model_code == "SAMPLING_STD")
         return record, DEFAULT_GENERIC_SPEC
 
-    @_db_operation
+    @_read_snapshot
     def resolve_exam_target(self, serial_no: str, *, model_code_hint: str = "") -> ExamTarget:
         clean_serial = serial_no.strip()
         record = self._device_by_serial(clean_serial)
@@ -1323,11 +1323,17 @@ class SQLiteDeviceRepository:
             self._db.execute("BEGIN IMMEDIATE")
             prior = self._device_row(data["serial_no"])
             if prior is not None and prior["is_registered"] and not overwrite_existing:
-                return _record(prior), False
+                return self._record_for_exam(prior,None), False
             known = self._record_for_exam(prior, None) if prior else None
             prior_dates = (known.first_exam_date, known.last_exam_date) if known else ()
             echoed = set(prior_dates) | ({prior["first_exam_date"], prior["last_exam_date"]} if prior else set())
             offered = [day for day in (record.first_exam_date,record.last_exam_date) if day not in echoed]
+            if prior and self._db.execute("""SELECT 1 FROM field_equipment f JOIN field_inspections i
+                    ON i.equipment_id=f.id JOIN field_inspection_versions v USING(visit_id)
+                    WHERE f.legacy_id=? AND v.state='confirmed' LIMIT 1""", (prior["id"],)).fetchone():
+                # Summaries cached by a caller are not independent observations after a revision exists.
+                # Original registration and explicit page/history dates remain authoritative.
+                offered = []
             dates = [day for d in (*past_dates, *offered, *prior_dates)
                      if isinstance(d, str) and (day := _date_text(d, strict=True))]
             data.update(first_exam_date=min(dates, default=None), last_exam_date=max(dates, default=None), now=_now())
@@ -1844,7 +1850,7 @@ class SQLiteDeviceRepository:
             if draft is not None:
                 self._db.execute('DELETE FROM lcd_drafts WHERE session_uuid=?', (session,))
             previous = _export_previous_date(snapshot, None)
-            return exam_log_id, previous, _record(self._device_row(serial))
+            return exam_log_id, previous, self._record_for_exam(self._device_row(serial), None)
 
     @_db_operation
     def list_superseded_reviews(self, exam_log_id: int) -> list[dict[str, object]]:

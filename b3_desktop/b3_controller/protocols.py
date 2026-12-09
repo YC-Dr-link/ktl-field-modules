@@ -27,7 +27,16 @@ class RecordImportIndex(Protocol):
 
 
 class InspectionVersionReader(Protocol):
-    def inspection_version(self, visit_id: str, version: int) -> dict: ...
+    def inspection_version(self, visit_id: str, version: int | None = None) -> dict: ...
+
+    def equipment_inspections(self, equipment_id: int) -> list[dict]: ...
+
+    def previous_inspection(self, equipment_id: int, exam_date: str | None, *, exclude_visit: str = "",
+                            exclude_b3_exam_log_id: int | None = None) -> dict: ...
+
+    def save_inspection(self, equipment_id: int, visit_id: str, *, expected_version: int, request_key: str,
+                        state: str, exam_date: str | None, photos: Sequence[str], record_pages: Sequence[int],
+                        results: dict) -> dict: ...
 
 
 @runtime_checkable
