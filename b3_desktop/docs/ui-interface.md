@@ -243,7 +243,7 @@ controller = ExamController(
 PDF와 기존 cropper가 지원하는 래스터 이미지를 받습니다. 페이지 번호는 0부터 시작합니다.
 실패는 source/page_index와 함께 반환하며 성공한 다른 페이지 결과는 계속 전달합니다.
 not_record, needs_serial, needs_check, new_candidate, existing_candidate, already_imported를 구분합니다.
-번호 보정은 `controller.preview_record_page(path, index, confirmed_serial="MFG-A")`로 한 쪽만 다시 읽습니다.
+번호 보정은 `controller.preview_record_page(path, index, confirmed_serial="MFG-A", expected_sha=file_sha)`로 한 쪽만 다시 읽습니다.
 미리보기 단계는 기존 장비를 수정하지 않습니다. 다음은 사용자가 날짜와 연결 대상을 확인한 뒤 호출합니다.
 
     page = repo.confirm_record_page(file_sha, page_index, proposal["record"],
