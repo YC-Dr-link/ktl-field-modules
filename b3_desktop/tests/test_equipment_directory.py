@@ -33,6 +33,16 @@ def test_later_link_preserves_every_older_handle(tmp_path):
         assert [repo.equipment_detail(i)["equipment_id"] for i in (a, b, c)] == [c, c, c]
 
 
+def test_sticker_revision_detects_aba(tmp_path):
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        d=repo.create_equipment("A")
+        e=repo.set_equipment_sticker(d["equipment_id"],"B",expected="A",expected_revision=d["identity_revision"])
+        repo.set_equipment_sticker(d["equipment_id"],"A",expected="B",expected_revision=e["identity_revision"])
+        with pytest.raises(DatabaseError) as stale:
+            repo.set_equipment_sticker(d["equipment_id"],"B",expected="A",expected_revision=d["identity_revision"])
+        assert stale.value.code=="STALE_EQUIPMENT" and repo.find_equipment("A")["identity_revision"]==3
+
+
 def test_serial_and_sticker_are_independent(tmp_path):
     path = tmp_path / "db"
     with SQLiteDeviceRepository(path) as repo:
