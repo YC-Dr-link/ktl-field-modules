@@ -22,6 +22,17 @@ def test_explicit_link_preserves_both_handles_and_rejects_stale_confirmation(tmp
         assert repo.set_equipment_sticker(source, "TAG-2", expected="TAG-1")["equipment_id"] == target
 
 
+def test_later_link_preserves_every_older_handle(tmp_path):
+    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+        a = repo.create_equipment(None)["equipment_id"]
+        repo.register_device(DeviceRecord("SER", "M", "", "", "", "", ""), [])
+        b = repo.search_equipment("SER")[0]["equipment_id"]
+        c = repo.create_equipment("TAG")["equipment_id"]
+        repo.link_b3_equipment(a, b, expected_sticker=None, expected_serial="SER")
+        repo.link_b3_equipment(c, a, expected_sticker="TAG", expected_serial="SER")
+        assert [repo.equipment_detail(i)["equipment_id"] for i in (a, b, c)] == [c, c, c]
+
+
 def test_serial_and_sticker_are_independent(tmp_path):
     path = tmp_path / "db"
     with SQLiteDeviceRepository(path) as repo:
