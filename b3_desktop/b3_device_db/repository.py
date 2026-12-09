@@ -786,7 +786,11 @@ class SQLiteDeviceRepository:
                 (key[0],key[1],chunk_ref)).fetchone()
             if (not previous and (meta["confirmed_text"] != chunk["final_value"]
                                  or meta["review_source"] != chunk["review_source"])):
-                raise DatabaseError("INVALID_SAMPLE_LINK", "First B3 sample must match the original human decision")
+                # Confirm the business correction even if the first training label has no verifiable human decision.
+                attested = meta.get("human_decision")
+                if attested != {"visit_id":key[0],"version":key[1],"confirmed_text":meta["confirmed_text"],
+                                "review_source":meta["review_source"],"panel_sha":panel_sha,"field_sha":field_sha}:
+                    return None
         encoded = json.dumps(meta, sort_keys=True, ensure_ascii=False, allow_nan=False)
         prior = self._db.execute("""SELECT * FROM field_ocr_samples WHERE visit_id=? AND version=?
             AND photo=? AND screen=? AND field=?""", key).fetchone()
@@ -838,25 +842,11 @@ class SQLiteDeviceRepository:
         result["snapshot"] = json.loads(row["snapshot"])
         return result
 
-    @_db_operation
-    def save_inspection(self, equipment_id: int, visit_id: str, *, expected_version: int, request_key: str,
-                        state: str, exam_date: str | None, photos: Sequence[str], record_pages: Sequence[int],
-                        results: dict, _sample_inputs=(), _capture_policy=None) -> dict:
-        """Compare-and-swap an immutable draft, confirmation or correction. A read is sufficient to re-export."""
-        if not (_nonblank(visit_id) and _nonblank(request_key) and _valid_sqlite_int(expected_version, lo=0)):
-            raise DatabaseError("INVALID_INSPECTION", "Supply stable visit and request IDs and expected version")
-        if state not in ("confirmed", "draft") or (exam_date is None and state == "confirmed"):
-            raise DatabaseError("INVALID_INSPECTION", "Confirmation requires an exam date")
-        if exam_date is not None:
-            exam_date = date.fromisoformat(exam_date).isoformat()
-        if (not isinstance(photos, (tuple, list)) or not all(_nonblank(p) for p in photos)
-                or not isinstance(record_pages, (tuple, list)) or not all(_valid_sqlite_int(p) for p in record_pages)
-                or not isinstance(results, dict)):
-            raise DatabaseError("INVALID_INSPECTION", "Invalid photo, page or value payload")
-        payload = {"photos": list(photos), "record_pages": list(record_pages), "results": results}
+    @staticmethod
+    def _validate_review_outputs(results, photos):
         if "review_fields" in results:
             fields, outputs = results["review_fields"], results.get("values")
-            if not isinstance(fields, list) or not isinstance(outputs, list):
+            if not isinstance(fields, list) or (fields and not isinstance(outputs, list)):
                 raise DatabaseError("INVALID_SAMPLE_LINK", "Supply review fields and ordered export values")
             identities, positions, chunk_ids = set(), set(), set()
             for item in fields:
@@ -877,6 +867,23 @@ class SQLiteDeviceRepository:
                 positions.add(pos)
                 if chunk_id is not None:
                     chunk_ids.add(chunk_id)
+
+    @_db_operation
+    def save_inspection(self, equipment_id: int, visit_id: str, *, expected_version: int, request_key: str,
+                        state: str, exam_date: str | None, photos: Sequence[str], record_pages: Sequence[int],
+                        results: dict, _sample_inputs=(), _capture_policy=None) -> dict:
+        """Compare-and-swap an immutable draft, confirmation or correction. A read is sufficient to re-export."""
+        if not (_nonblank(visit_id) and _nonblank(request_key) and _valid_sqlite_int(expected_version, lo=0)):
+            raise DatabaseError("INVALID_INSPECTION", "Supply stable visit and request IDs and expected version")
+        if state not in ("confirmed", "draft") or (exam_date is None and state == "confirmed"):
+            raise DatabaseError("INVALID_INSPECTION", "Confirmation requires an exam date")
+        if exam_date is not None:
+            exam_date = date.fromisoformat(exam_date).isoformat()
+        if (not isinstance(photos, (tuple, list)) or not all(_nonblank(p) for p in photos)
+                or not isinstance(record_pages, (tuple, list)) or not all(_valid_sqlite_int(p) for p in record_pages)
+                or not isinstance(results, dict)):
+            raise DatabaseError("INVALID_INSPECTION", "Invalid photo, page or value payload")
+        payload = {"photos": list(photos), "record_pages": list(record_pages), "results": results}
         def fingerprint_for(owner_id):
             encoded = json.dumps([owner_id, expected_version, state, exam_date, payload], allow_nan=False,
                                  ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
@@ -945,6 +952,12 @@ class SQLiteDeviceRepository:
                     if "previous_override" not in effective and "previous_override" in prior_output:
                         effective["previous_override"] = prior_output["previous_override"]
                     payload["export_previous_override"] = original_previous or ""
+            elif latest and latest["state"] == "confirmed":
+                # A date-only correction of an unlinked visit keeps its last confirmed output row, not its samples.
+                prior_output = self.inspection_version(visit_id)["snapshot"]["results"]
+                inherited = {k: prior_output[k] for k in ("values","photo_first","previous_override") if k in prior_output}
+                payload["results"] = {**inherited, **results}
+            self._validate_review_outputs(payload["results"], photos)
             if "previous_override" in payload["results"]:
                 payload["export_previous_override"] = _valid_utf8_str(payload["results"]["previous_override"])
             # Freeze export master values so later OCR, corrections and sticker edits cannot change a reprint.

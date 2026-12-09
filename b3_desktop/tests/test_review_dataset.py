@@ -14,6 +14,9 @@ from b3_cropper.svd_tile import png_size, verify_panel_field, capture_source_rec
 from b3_cropper.lcd_processor import capture_review_pixels
 from b3_cropper.contracts import SafeImage, Stage1Result
 from b3_exporter.writer import format_value
+from b3_exporter.writer import CsvTxtExporter
+from b3_controller.service import ExamController
+from b3_cropper import svd_tile
 from b3_device_db.repository import DatabaseError, SQLiteDeviceRepository
 
 
@@ -165,3 +168,94 @@ def test_atomic_confirmation_rejects_unrelated_crop_and_rolls_back_first_sample(
         assert repo.equipment_inspections(eid)==[]
         assert repo._db.execute("SELECT count(*) FROM field_ocr_images").fetchone()[0]==0
         assert not repo.review_samples("v",1)
+
+
+def controller(repo, capture=None):
+    return ExamController(cropper=None, ocr=None, repo=repo, masker=None, vision=None, exporter=CsvTxtExporter(),
+                          tile_renderer=svd_tile, review_capture=capture, review_reader_version="synthetic-1")
+
+
+def selection(**changes):
+    keys = ("photo", "screen", "field", "value_index", "ocr_text", "confirmed_text",
+            "review_source", "position_reliable", "convert")
+    source = field()
+    return {**{k:source[k] for k in keys}, **changes}
+
+
+def test_controller_only_review_capture_date_correction_and_replay(tmp_path):
+    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+        calls = []
+        def capture(*args):
+            calls.append(args)
+            return generic_capture(*args)
+        ctl = controller(repo, capture)
+        assert not ctl.ocr_collection_enabled()
+        equipment_id = ctl.create_equipment("TEST")["equipment_id"]
+        visit = dict(equipment_id=equipment_id, visit_id="v", state="confirmed", exam_date="2025-01-01",
+                     expected_version=0, request_key="first", photos=["p"], record_pages=[],
+                     results={"values":["125"], "photo_first":"first.png"})
+        ctl.set_ocr_collection(True)
+        a = selection()
+        with pytest.raises(ValueError, match="only the review"):
+            ctl.save_reviewed_inspection(inspection=visit, samples=[dict(a, human_decision={})])
+        v1 = ctl.save_reviewed_inspection(inspection=visit, samples=[a])
+        sid, = [r["id"] for r in ctl.review_samples("v", 1)]
+        assert ctl.review_sample(sid)["metadata"]["confirmed_text"] == ".125"
+        assert ctl.export_review_samples([sid], tmp_path / "review.zip").exists()
+        assert ctl.export_inspection_versions([("v", 1)], tmp_path / "initial.csv").exists()
+        assert calls == [("p", "lcd", "key")]
+        # Restart with no reader available. Stored evidence and the original policy govern retries.
+        ctl = controller(repo)
+        ctl.set_ocr_collection(False)
+        assert ctl.save_reviewed_inspection(inspection=visit, samples=[a]) == v1
+        with pytest.raises(ValueError, match="differs"):
+            ctl.save_reviewed_inspection(inspection=visit, samples=[dict(a, confirmed_text=".126")])
+        ctl.set_ocr_collection(True)
+        correction = dict(visit, expected_version=1, request_key="correct-day", exam_date="2025-02-01", results={})
+        v2 = ctl.save_reviewed_inspection(inspection=correction)
+        assert v2["snapshot"]["results"] == {"values":["125"], "photo_first":"first.png", "review_fields":[]}
+        assert ctl.review_samples("v", 2) == []
+        for enabled in (False, True):
+            ctl.set_ocr_collection(enabled)
+            assert ctl.save_reviewed_inspection(inspection=correction) == v2
+        assert ctl.inspection_version("v") == v2
+
+
+def test_b3_opt_in_first_corrected_sample_requires_its_actual_review(tmp_path):
+    from test_lcd_db import CHUNK, SERIAL, TEMPLATE, finalize
+    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+        source = png((100,80))
+        photo_id = hashlib.sha256(source).hexdigest()
+        photo = SafeImage("synthetic", source, photo_id)
+        reading = Stage1Result(0, TEMPLATE.template_key, lcd_box_ltrb=(.1,.1,.9,.9), status="ok")
+        captured = capture_review_pixels(photo, reading, TEMPLATE, CHUNK.field_key)
+        chunk = replace(CHUNK, source_sha256=photo_id, rot_cw=0, lcd_box_ltrb=reading.lcd_box_ltrb,
+                        chunk_png_bytes=captured["field_png"])
+        exam_id, _, _ = finalize(repo, chunks=(chunk,), sha256_by_name={"synthetic.png":photo_id})
+        ctl = controller(repo, lambda *_: captured)
+        device, = ctl.search_equipment(SERIAL)
+        stored, = ctl.list_exam_chunks_metadata(exam_id)
+        a = selection(photo=photo_id, screen=TEMPLATE.template_key, field=chunk.field_key, b3_chunk_id=stored["id"],
+                      ocr_text=chunk.ai_raw_value, confirmed_text="3", convert="number")
+        visit = dict(equipment_id=device["equipment_id"], visit_id="v", state="confirmed", exam_date="2024-02-29",
+                     photos=[photo_id], record_pages=[], expected_version=0, request_key="create",
+                     results={"b3_exam_log_id":exam_id, "values":["3"]})
+        ctl.save_reviewed_inspection(inspection=visit, samples=[a])
+        ctl.set_ocr_collection(True)
+        assert ctl.save_reviewed_inspection(inspection=visit, samples=[a])["version"] == 1
+        assert ctl.review_samples("v",1) == []
+        correction = dict(visit, expected_version=1, request_key="correct", results={"values":["4"]})
+        corrected = dict(a, confirmed_text="4")
+        v2 = ctl.save_reviewed_inspection(inspection=correction, samples=[corrected])
+        assert v2["snapshot"]["results"]["values"] == ["4"] and not ctl.review_samples("v",2)
+        captured["human_decision"] = dict(visit_id="v", version=3, confirmed_text="4", review_source="human_edited",
+            panel_sha=hashlib.sha256(captured["panel_png"]).hexdigest(), field_sha=hashlib.sha256(captured["field_png"]).hexdigest())
+        v3 = ctl.save_reviewed_inspection(inspection=dict(correction, expected_version=2, request_key="review"),
+                                          samples=[corrected])
+        sample, = ctl.review_samples("v",3)
+        assert sample["metadata"]["confirmed_text"] == v3["snapshot"]["results"]["values"][0] == "4"
+        correction = dict(visit, expected_version=3, request_key="date-only", exam_date="2024-03-01", results={})
+        v4 = ctl.save_reviewed_inspection(inspection=correction)
+        assert v4["snapshot"]["results"]["values"] == ["4"] and not ctl.review_samples("v",4)
+        ctl.set_ocr_collection(False)
+        assert ctl.save_reviewed_inspection(inspection=correction) == v4

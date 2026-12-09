@@ -16,8 +16,9 @@ from b3_cropper.contracts import (
 )
 
 from .api_keys import ApiKeyProvider, has_api_key, save_api_key
+from . import review_samples as dataset
 from .protocols import (
-    InspectionVersionReader, RecordImportIndex, RecordPageCounter,
+    InspectionVersionReader, RecordImportIndex, RecordPageCounter, ReviewDatasetRepository,
     DeviceRepository, DocCropper, Exporter, LcdDeviceRepository, LcdDraftDeletion, LocalOCREngine, PhotoMasker,
     Stage1Extractor, Stage2CpuProcessor, Stage3QualityGate, TileRenderer, VisionAIClient,
 )
@@ -140,6 +141,8 @@ class ExamController:
         compose_sheets: Callable[..., tuple[TileSheetBundle, ...]] | None = None,
         render_diag_png: Callable[[bytes], bytes] | None = None,
         tile_renderer: TileRenderer | None = None,
+        review_capture: Callable[[str, str, str], dict] | None = None,
+        review_reader_version: str | None = None,
         stage2_cpu: Stage2CpuProcessor | None = None, user_preset_dir: str | Path | None = None,
     ) -> None:
         self._cropper = cropper
@@ -164,6 +167,10 @@ class ExamController:
                 render_diag_png = tile_renderer.render_color_svd_diag_png
         self._compose_sheets = compose_sheets
         self._render_diag_png = render_diag_png
+        self._review_capture = review_capture
+        self._review_reader_version = review_reader_version
+        self._review_png_size = getattr(tile_renderer, "png_size", None)
+        self._review_verify_field = getattr(tile_renderer, "verify_panel_field", None)
 
     def list_serial_templates(self, serial_no: str) -> list[TemplateSpec]:
         return cast(LcdDeviceRepository, self._repo).list_serial_templates(serial_no)
@@ -654,12 +661,43 @@ class ExamController:
     def save_inspection(self, equipment_id: int, visit_id: str, *, expected_version: int, request_key: str,
                         state: str, exam_date: str | None, photos: Sequence[str], record_pages: Sequence[int],
                         results: dict) -> dict:
+        if "review_fields" in results:
+            raise ValueError("Use save_reviewed_inspection for source-bound evidence")
         return cast(InspectionVersionReader,self._repo).save_inspection(
             equipment_id,visit_id,expected_version=expected_version,request_key=request_key,state=state,
             exam_date=exam_date,photos=photos,record_pages=record_pages,results=results)
 
     def inspection_version(self, visit_id: str, version: int | None = None) -> dict:
         return cast(InspectionVersionReader,self._repo).inspection_version(visit_id,version)
+
+    def set_ocr_collection(self, enabled: bool) -> None:
+        cast(ReviewDatasetRepository, self._repo).set_ocr_collection(enabled)
+
+    def ocr_collection_enabled(self) -> bool:
+        return cast(ReviewDatasetRepository, self._repo).ocr_collection_enabled()
+
+    def save_reviewed_inspection(self, *, inspection: dict, samples: Sequence[dict] = (),
+                                 session: "LcdExamSession | None" = None) -> dict:
+        """Confirm UI field selections using the configured reader or a live B3 LCD session."""
+        capture = self._review_capture
+        if session is not None:
+            from .lcd_session import LcdExamSession
+            if not isinstance(session, LcdExamSession):
+                raise ValueError("Supply the LCD session returned by open_lcd_session")
+            capture = session.capture_review_pixels
+        return dataset.save_selected_fields(
+            self._repo, inspection=inspection, selections=samples, capture=capture,
+            reader_version=self._review_reader_version, png_size=self._review_png_size,
+            verify_panel_field=self._review_verify_field, format_value=self._exporter.format_value)
+
+    def review_samples(self, visit_id: str, version: int) -> list[dict]:
+        return cast(ReviewDatasetRepository, self._repo).review_samples(visit_id, version)
+
+    def review_sample(self, sample_id: int) -> dict:
+        return cast(ReviewDatasetRepository, self._repo).review_sample(sample_id)
+
+    def export_review_samples(self, sample_ids: Sequence[int], out_path: str | Path) -> Path:
+        return dataset.export_review_samples(self._repo, sample_ids, out_path)
 
     def equipment_inspections(self, equipment_id: int) -> list[dict]:
         return cast(InspectionVersionReader,self._repo).equipment_inspections(equipment_id)

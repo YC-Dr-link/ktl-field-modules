@@ -60,11 +60,56 @@ def prepare_review_field(*, value_index, photo, screen, field, reader_version, s
                     confirmed_text=confirmed_text, output_value=output_value, review_source=review_source,
                     convert=convert, source_sha256=digest, capture_binding="reader_source_v1")
     if b3_chunk_id is not None:
+        if pinned.get("human_decision") is not None:
+            # Only a decision from the reader-owned review store, never a flag supplied in sample metadata.
+            metadata["human_decision"] = pinned["human_decision"]
         metadata.update(template_revision=pinned["template_revision"], rot_cw=pinned["rot_cw"],
                         lcd_box_ltrb=list(pinned["lcd_box_ltrb"]), b3_chunk_id=b3_chunk_id)
     return dict(photo=photo, screen=screen, field=field, value_index=value_index, metadata=metadata,
                 panel_sha=hashlib.sha256(panel_png).hexdigest(), field_sha=hashlib.sha256(field_png).hexdigest(),
                 position_reliable=True, b3_chunk_id=b3_chunk_id)
+
+
+def save_selected_fields(repo, *, inspection, selections, capture, reader_version, png_size,
+                         verify_panel_field, format_value):
+    """Translate UI decisions to evidence. Replays compare selections to frozen data without reopening photos."""
+    if "review_fields" in inspection["results"]:
+        raise ValueError("Review descriptors are produced by reader-bound capture")
+    policy, existing = repo.review_capture_request(inspection["visit_id"], inspection["request_key"])
+    if not policy:
+        return repo.save_inspection(**inspection, _capture_policy=False)
+    fields, inputs = [], []
+    selection_keys = {"photo", "screen", "field", "value_index", "ocr_text", "confirmed_text",
+                      "convert", "review_source", "position_reliable"}
+    for selection in selections:
+        if set(selection) - {"b3_chunk_id"} != selection_keys:
+            raise ValueError("Supply only the review selection fields documented for the UI")
+        if selection["review_source"] not in ("human_approved", "human_edited") or selection["position_reliable"] is not True:
+            continue
+        identity = tuple(selection[name] for name in ("photo", "screen", "field"))
+        if existing is not None:
+            row = next((r for r in existing if (r["photo"], r["screen"], r["field"]) == identity), None)
+            if (row is None or row["value_index"] != selection["value_index"]
+                    or row.get("b3_chunk_id") != selection.get("b3_chunk_id")
+                    or any(row["metadata"][name] != selection[name] for name in
+                           ("ocr_text", "confirmed_text", "convert", "review_source"))):
+                raise ValueError("Request differs from its original confirmation")
+            fields.append(row)
+            continue
+        if not callable(capture) or not callable(png_size) or not reader_version:
+            raise ValueError("Configure the source reader, its version and the PNG renderer before collecting")
+        pinned = capture(*identity)
+        geometry = {name: pinned[name] for name in ("source_size", "panel_box", "field_box", "panel_png", "field_png")}
+        descriptor = prepare_review_field(
+            **selection, **geometry, reader_version=reader_version, png_size=png_size, verify_panel_field=verify_panel_field,
+            format_value=format_value, output_value=format_value(selection["confirmed_text"], selection["convert"]),
+            capture=lambda *_: pinned)
+        if descriptor is None:
+            raise ValueError("The reader could not verify the selected field position")
+        fields.append(descriptor)
+        inputs.append((descriptor, pinned["panel_png"], pinned["field_png"]))
+    results = {**inspection["results"], "review_fields": fields}
+    return repo.save_inspection(**{**inspection, "results": results}, _sample_inputs=inputs, _capture_policy=True)
 
 
 def save_reviewed_inspection(repo, *, inspection, samples, capture=None):
