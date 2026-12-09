@@ -669,6 +669,9 @@ class SQLiteDeviceRepository:
                     self._db.execute("ALTER TABLE field_equipment ADD COLUMN merged_into INTEGER REFERENCES field_equipment(id)")
                 if "identity_revision" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_equipment)")}:
                     self._db.execute("ALTER TABLE field_equipment ADD COLUMN identity_revision INTEGER NOT NULL DEFAULT 1")
+                self._db.execute("""CREATE TRIGGER IF NOT EXISTS field_identity_on_serial_change
+                    AFTER UPDATE OF serial_no ON devices WHEN OLD.serial_no <> NEW.serial_no
+                    BEGIN UPDATE field_equipment SET identity_revision=identity_revision+1 WHERE legacy_id=NEW.id; END""")
                 chunk_columns = [row['name'] for row in self._db.execute('PRAGMA table_info(exam_chunk_readings)')]
                 if 'review_source' not in chunk_columns:
                     self._db.execute("""ALTER TABLE exam_chunk_readings ADD COLUMN review_source TEXT
@@ -925,11 +928,11 @@ class SQLiteDeviceRepository:
                     or source["manufacturer_serial"] != expected_serial):
                 raise DatabaseError("STALE_EQUIPMENT", "Reload both equipment records before linking")
             target_id, old_id = keep["equipment_id"], source["equipment_id"]
-            if target_id == old_id:
-                return keep
             if ((expected_revision is not None and expected_revision != keep["identity_revision"]) or
                     (expected_b3_revision is not None and expected_b3_revision != source["identity_revision"])):
                 raise DatabaseError("STALE_EQUIPMENT", "Reload both equipment records before linking")
+            if target_id == old_id:
+                return keep
             if keep["legacy_id"] is not None or source["sticker"] is not None:
                 raise DatabaseError("EQUIPMENT_LINK_CONFLICT", "Resolve conflicting device identities first")
             self._db.execute("UPDATE field_equipment SET merged_into=? WHERE merged_into=?", (target_id, old_id))
@@ -1347,13 +1350,22 @@ class SQLiteDeviceRepository:
             return self._record_for_exam(saved,None)
 
     @_db_operation
-    def update_serial(self, old_serial: str, new_serial: str) -> None:
+    def update_serial(self, old_serial: str, new_serial: str, *, equipment_id: int | None = None,
+                      expected_revision: int | None = None) -> None:
         _valid_utf8_str(old_serial, "INVALID_RECORD")
         _valid_utf8_str(new_serial, "INVALID_RECORD")
         if not (_nonblank(old_serial) and _nonblank(new_serial)):
             raise DatabaseError("INVALID_RECORD", "일련번호가 비어 있음")
         old, new = old_serial.strip(), new_serial.strip()
         with self._db:
+            self._db.execute("BEGIN IMMEDIATE")
+            if equipment_id is not None or expected_revision is not None:
+                if not _valid_sqlite_int(equipment_id) or not _valid_sqlite_int(expected_revision):
+                    raise DatabaseError("INVALID_REVISION", "Supply both equipment ID and revision")
+                owner = self.equipment_detail(equipment_id)
+                if (owner["legacy_id"] is None or owner["manufacturer_serial"] != old
+                        or owner["identity_revision"] != expected_revision):
+                    raise DatabaseError("STALE_EQUIPMENT", "Reload equipment before changing manufacturer serial")
             try:
                 changed = self._db.execute("UPDATE devices SET serial_no=?, updated_at=? WHERE serial_no=?",
                                            (new, _now(), old))

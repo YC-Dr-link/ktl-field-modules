@@ -216,8 +216,8 @@ controller = ExamController(
 실제 전송 함수는 앱이 주입한다. `send_document(prompt, png_bytes, json_schema)`는 파싱된 딕셔너리를 반환한다. `send_lcd(request)`, `send_quality(request)`는 각각 요청의 `config`, `prompt`, `json_schema`와 이미지 바이트(`png_bytes`, `sheet_png_bytes`)를 사용해 파싱된 딕셔너리를 반환한다.
 ## 기기 대장 · #33
 
-로컬 어댑터는 기존 `SQLiteDeviceRepository` 인스턴스를 공유합니다.
-`repo.find_equipment("TAG-A")`는 정확히 일치하는 기기가 없으면 `None`, 빈 문자열이면
+UI는 기존 ExamController(아래 ctl) 인스턴스를 공유합니다.
+`ctl.find_equipment("TAG-A")`는 정확히 일치하는 기기가 없으면 `None`, 빈 문자열이면
 `MISSING_STICKER`를 반환하거나 발생시킵니다. `search_equipment(query)`와
 `equipment_detail(equipment_id)`는 같은 모양의 행을 사용합니다.
 
@@ -227,17 +227,20 @@ controller = ExamController(
 
 장비만 먼저 만들 때는 `create_equipment("TAG-A", model="MODEL")`, 번호도 미확인이면
 `create_equipment(None)`를 호출합니다. 기존 장비는 대장에 자동 노출되며 스티커는
-확인 전까지 비어 있습니다. 사용자가 고른 행에 `set_equipment_sticker(id, "TAG-A", expected=None)`로
+확인 전까지 비어 있습니다. 사용자가 고른 행에 `ctl.set_equipment_sticker(id, "TAG-A", expected=None, expected_revision=rev)`로
 연결합니다. 번호 정정은 기존 번호를 expected에 보냅니다. 중복은 STICKER_CONFLICT,
 오래된 수정은 STALE_EQUIPMENT입니다. 두 번호가 같은 문자열이어도 자동 병합하지 않습니다.
 
 스티커로 만든 장비와 B3 제조번호로 만든 장비가 둘 다 있으면 운영자가 두 행을 확인하고
-`repo.link_b3_equipment(스티커행ID, B3행ID, expected_sticker="TAG-A", expected_serial="MFG-A")`
+`ctl.link_b3_equipment(스티커행ID, B3행ID, expected_sticker="TAG-A", expected_serial="MFG-A", expected_revision=rev, expected_b3_revision=b3_rev)`
 를 호출합니다. 스티커 행이 대표 ID이며 이전 B3 대장 ID로도 대표 행을 열 수 있습니다.
 확인 당시의 번호가 바뀌었거나 두 행에 서로 다른 스티커 또는 B3 장비가 있으면 처리를 중단합니다.
 UI는 상세 조회의 identity_revision을 수정 요청의 expected_revision에 함께 보내야 합니다.
 연결 시 상대 행의 expected_b3_revision도 전달합니다. A→B→A 뒤 늦게 도착한 요청은
 STALE_EQUIPMENT이므로 최신 행을 다시 확인합니다. 이 인자가 없는 종전 호출은 문자열 비교만 수행합니다.
+
+
+제조번호 정정은 `ctl.update_serial(old, new, equipment_id=id, expected_revision=rev)`입니다. 기기 ID와 제조번호의 같은 버전을 검증한 뒤 기존 초안도 갱신합니다. 종전 두 위치 인자는 호환 모드이며 제조번호 변경 시에도 identity_revision은 증가합니다.
 
 ## 선택형 기록부 가져오기 · #34
 
@@ -249,17 +252,19 @@ not_record, needs_serial, needs_check, new_candidate, existing_candidate, alread
 번호 보정은 `controller.preview_record_page(path, index, confirmed_serial="MFG-A", expected_sha=file_sha)`로 한 쪽만 다시 읽습니다.
 미리보기 단계는 기존 장비를 수정하지 않습니다. 다음은 사용자가 날짜와 연결 대상을 확인한 뒤 호출합니다.
 
-    page = repo.confirm_record_page(file_sha, page_index, proposal["record"],
+    page = controller.confirm_record_page(file_sha, page_index, proposal["record"],
                                     confirmed_dates, equipment_id=selected_equipment_id)
 
 기등록 제조번호의 연결 대상을 생략하면 SELECT_EQUIPMENT입니다. 신규 장비만 equipment_id를 생략할 수 있습니다.
 동일 파일 SHA-256 및 페이지의 재접수는 기존 ID를 반환합니다. 새 스캔의 확인 날짜는
-이전 스캔과 구분해 보존합니다. `repo.equipment_record_pages(equipment_id)`는 등록된 쪽의 파일 해시,
+이전 스캔과 구분해 보존합니다. `controller.equipment_record_pages(equipment_id)`는 등록된 쪽의 파일 해시,
 페이지 인덱스, 검수된 필드·날짜를 반환합니다. 재시도 때는 같은 내용의 파일을 사용합니다.
 
 같은 파일·쪽에 이전과 다른 확인 날짜나 필드를 제출하면 PAGE_REVISION_CONFLICT입니다.
 이전 페이지를 조회해 차이를 보여주세요. 최초 승인값은 보존합니다. 검색에는 확인한 기록부의
 제조번호도 포함됩니다. link_b3_equipment 확인 시 양쪽 장비의 기록부를 대표 장비로 함께 연결합니다.
+
+
 
 ## 검사 회차와 정정 · #35
 
