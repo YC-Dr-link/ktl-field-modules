@@ -131,6 +131,13 @@ def _chunk_table_sql(verdicts):
 
 
 _LCD_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS field_equipment (
+        id INTEGER PRIMARY KEY, sticker TEXT UNIQUE,
+        legacy_id INTEGER UNIQUE REFERENCES devices(id), model TEXT NOT NULL DEFAULT '',
+        name TEXT NOT NULL DEFAULT '')""",
+    """CREATE TRIGGER IF NOT EXISTS field_equipment_on_device AFTER INSERT ON devices
+       BEGIN INSERT OR IGNORE INTO field_equipment(legacy_id) VALUES(NEW.id); END""",
+    "INSERT OR IGNORE INTO field_equipment(legacy_id) SELECT id FROM devices",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_logs_session_uuid ON exam_logs(session_uuid)",
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_exam_logs_id_device ON exam_logs(id, device_id)",
     """CREATE TABLE IF NOT EXISTS serial_templates (
@@ -637,6 +644,67 @@ class SQLiteDeviceRepository:
 
     def __enter__(self):
         return self
+
+    def _equipment_rows(self):
+        return """SELECT f.id AS equipment_id, f.sticker, f.legacy_id, d.serial_no AS manufacturer_serial,
+                  coalesce(nullif(f.model,''),d.model_code,'') AS model,
+                  coalesce(nullif(f.name,''),d.device_name,'') AS name,
+                  d.last_exam_date AS recent_exam_date,
+                  EXISTS(SELECT 1 FROM lcd_drafts l WHERE l.serial_no=d.serial_no) AS has_draft
+                  FROM field_equipment f LEFT JOIN devices d ON d.id=f.legacy_id"""
+
+    @_db_operation
+    def equipment_detail(self, equipment_id: int) -> dict:
+        row = self._db.execute(self._equipment_rows() + " WHERE f.id=?", (equipment_id,)).fetchone()
+        if row is None:
+            raise DatabaseError("EQUIPMENT_NOT_FOUND", "Unknown equipment ID")
+        return dict(row)
+
+    @_db_operation
+    def find_equipment(self, sticker: str) -> dict | None:
+        key = _valid_utf8_str(sticker).strip()
+        if not key:
+            raise DatabaseError("MISSING_STICKER", "Enter the equipment sticker number")
+        row = self._db.execute(self._equipment_rows() + " WHERE f.sticker=?", (key,)).fetchone()
+        return dict(row) if row else None
+
+    @_db_operation
+    def search_equipment(self, query: str = "") -> list[dict]:
+        key = _valid_utf8_str(query).strip()
+        rows = self._db.execute("SELECT * FROM (" + self._equipment_rows() + """)
+            WHERE instr(coalesce(sticker,''),?) OR instr(coalesce(manufacturer_serial,''),?)
+               OR instr(model,?) OR instr(name,?) OR ?='' ORDER BY equipment_id""", (key,) * 5)
+        return [dict(row) for row in rows]
+
+    @_db_operation
+    def create_equipment(self, sticker: str | None = None, *, model: str = "", name: str = "") -> dict:
+        key = None if sticker is None else _valid_utf8_str(sticker).strip()
+        if key == "":
+            raise DatabaseError("MISSING_STICKER", "Use None for an unlinked device")
+        with self._db:
+            try:
+                inserted = self._db.execute("INSERT INTO field_equipment(sticker,model,name) VALUES(?,?,?)",
+                                            (key, _valid_utf8_str(model), _valid_utf8_str(name)))
+            except sqlite3.IntegrityError as exc:
+                raise DatabaseError("STICKER_CONFLICT", "Sticker already assigned") from exc
+            return self.equipment_detail(inserted.lastrowid)
+
+    @_db_operation
+    def set_equipment_sticker(self, equipment_id: int, sticker: str, *, expected: str | None) -> dict:
+        """Link or correct the sticker on a selected device without changing its manufacturer serial."""
+        key = _valid_utf8_str(sticker).strip()
+        if not key:
+            raise DatabaseError("MISSING_STICKER", "Enter the equipment sticker number")
+        with self._db:
+            try:
+                changed = self._db.execute("UPDATE field_equipment SET sticker=? WHERE id=? AND sticker IS ?",
+                                           (key, equipment_id, expected))
+            except sqlite3.IntegrityError as exc:
+                raise DatabaseError("STICKER_CONFLICT", "Sticker already assigned") from exc
+            detail = self.equipment_detail(equipment_id)
+            if not changed.rowcount:
+                raise DatabaseError("STALE_EQUIPMENT", "Reload the equipment before editing")
+            return detail
 
     def __exit__(self, exc_type, exc, traceback):
         self.close()

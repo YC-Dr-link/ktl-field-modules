@@ -214,3 +214,20 @@ controller = ExamController(
 ```
 
 실제 전송 함수는 앱이 주입한다. `send_document(prompt, png_bytes, json_schema)`는 파싱된 딕셔너리를 반환한다. `send_lcd(request)`, `send_quality(request)`는 각각 요청의 `config`, `prompt`, `json_schema`와 이미지 바이트(`png_bytes`, `sheet_png_bytes`)를 사용해 파싱된 딕셔너리를 반환한다.
+## 기기 대장 · #33
+
+로컬 어댑터는 기존 `SQLiteDeviceRepository` 인스턴스를 공유합니다.
+`repo.find_equipment("TAG-A")`는 정확히 일치하는 기기가 없으면 `None`, 빈 문자열이면
+`MISSING_STICKER`를 반환하거나 발생시킵니다. `search_equipment(query)`와
+`equipment_detail(equipment_id)`는 같은 모양의 행을 사용합니다.
+
+    {"equipment_id": 1, "sticker": "TAG-A", "legacy_id": 3,
+     "manufacturer_serial": "MFG-A", "model": "MODEL", "name": "meter",
+     "recent_exam_date": null, "has_draft": 0}
+
+장비만 먼저 만들 때는 `create_equipment("TAG-A", model="MODEL")`, 번호도 미확인이면
+`create_equipment(None)`를 호출합니다. 기존 장비는 대장에 자동 노출되며 스티커는
+확인 전까지 비어 있습니다. 사용자가 고른 행에 `set_equipment_sticker(id, "TAG-A", expected=None)`로
+연결합니다. 번호 정정은 기존 번호를 expected에 보냅니다. 중복은 STICKER_CONFLICT,
+오래된 수정은 STALE_EQUIPMENT입니다. 두 번호가 같은 문자열이어도 자동 병합하지 않습니다.
+
