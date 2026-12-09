@@ -150,7 +150,7 @@ except B3Error as exc:
 
 ## 7. 오류 처리
 
-UI는 사용자 메시지를 `B3Error.message`에서 읽고 `B3Error.code`로 분기한다. 아래는 화면에 복구 동작이 필요한 대표 코드다.
+DB·업무 오류는 `B3Error.message`에서 읽고 `B3Error.code`로 분기한다. 검수 샘플 입력 단계에서 발생하는 `ValueError`는 잘못된 선택·변환·판독 근거로 처리한다. 아래는 화면에 복구 동작이 필요한 대표 코드다.
 
 | 코드 | UI 동작 |
 |---|---|
@@ -252,7 +252,7 @@ edit_revision 및 edit_origin을 유지한 채 confirm_device로 저장합니다
 잘못 읽은 대장의 제조번호를 사람이 먼저 정정한 다음 연결합니다. 기존 복수 번호를 가진
 대장은 record_serial_conflict가 참이므로 원본 쪽들을 확인한 뒤 그중 하나를 old로 지정합니다.
 연결 시 상대 행의 expected_b3_revision도 전달합니다. A→B→A 뒤 늦게 도착한 요청은
-STALE_EQUIPMENT이므로 최신 행을 다시 확인합니다. 이 인자가 없는 종전 호출은 문자열 비교만 수행합니다.
+STALE_EQUIPMENT이므로 최신 행을 다시 확인합니다. 컨트롤러의 스티커 정정·장비 연결 호출은 버전이 필수입니다. 직접 저장소를 호출하는 종전 버전 생략형은 문자열 비교만 수행합니다.
 
 
 제조번호 정정은 `ctl.update_serial(old, new, equipment_id=id, expected_revision=rev)`입니다. 기기 ID와 제조번호의 같은 버전을 검증한 뒤 기존 초안도 갱신합니다. 종전 두 위치 인자는 호환 모드이며 제조번호 변경 시에도 identity_revision은 증가합니다.
@@ -341,4 +341,5 @@ ctl.export_inspection_versions([(visit_id, confirmed["version"])], selected_csv_
 - 최초 확정에서 수집을 껐어도 이후 정정은 가능합니다. B3의 첫 샘플 텍스트·출처가 저장된 원래 사람 결정과 일치하면 그 칸을 수집합니다. 처음 수집하는 값이 원래 결정과 다르면 판독기 측 검수 저장소의 같은 회차·버전 결정이 있어야 합니다. 이 결정은 capture의 human_decision에 visit_id, version, confirmed_text, review_source, panel_sha, field_sha를 담습니다. 일반 B3 세션은 원래 픽셀만 재현하며 새 사람 결정을 발급하지 않습니다. 확인 근거가 빠진 첫 정정값은 검사·CSV에는 남고 학습 표본에서 빠집니다. 기존 B3 기록이 자동승인뿐인 칸을 사람 검수라고 보내면 저장 요청이 거절되므로 선택에서 제외합니다.
 - 날짜만 정정할 때는 같은 visit_id와 사진·기록부 목록, 새 request_key, 최신 expected_version, 변경 exam_date, results={}와 samples=[]를 보냅니다. 이전 확정 출력값과 첫 사진을 승계하고 새 샘플은 만들지 않습니다. 확정 버전과 적격 근거는 한 SQLite 트랜잭션으로 기록합니다.
 - 같은 request_key 재시도는 최초 저장의 수집 설정을 사용합니다. 최초 OFF이면 검수 샘플 입력은 읽거나 저장하지 않으므로 재시도에서 samples의 내용만 달라도 원래 버전을 반환합니다. 날짜·출력 등 업무 입력이 달라지면 충돌합니다. 최초 ON이면 저장된 적격 필드 선택까지 대조하며 같은 요청을 재시도할 때 원본 사진을 다시 열지 않습니다. 쓰기 직전 설정이 바뀐 경우 COLLECTION_CHANGED로 다시 시도합니다. 재검수한 값은 새 request_key·expected_version으로 새 확정 버전을 만듭니다.
+- 최초 ON의 선택 텍스트·필드가 재시도에서 바뀌어 해당 근거와 대조되지 않으면 ValueError입니다. SQLite에서 같은 키에 다른 업무 내용·선택 목록을 감지하면 B3Error(code="REQUEST_CONFLICT")입니다. 두 경우 입력을 확인하고 실제 정정일 때 새 키로 저장합니다.
 - 기존 샘플은 조회할 수 있습니다. revision_verified=False인 샘플은 새 버전으로 다시 확인해야 ZIP 추출이 가능합니다. ZIP에는 선택한 manifest.json 항목과 images/{sha256}.png가 들어갑니다. 수집 기본값과 관계없이 기존 B3 칸 PNG·검수 이력·CSV/TXT 저장은 유지됩니다.
