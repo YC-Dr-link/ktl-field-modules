@@ -235,6 +235,9 @@ controller = ExamController(
 `repo.link_b3_equipment(스티커행ID, B3행ID, expected_sticker="TAG-A", expected_serial="MFG-A")`
 를 호출합니다. 스티커 행이 대표 ID이며 이전 B3 대장 ID로도 대표 행을 열 수 있습니다.
 확인 당시의 번호가 바뀌었거나 두 행에 서로 다른 스티커 또는 B3 장비가 있으면 처리를 중단합니다.
+UI는 상세 조회의 identity_revision을 수정 요청의 expected_revision에 함께 보내야 합니다.
+연결 시 상대 행의 expected_b3_revision도 전달합니다. A→B→A 뒤 늦게 도착한 요청은
+STALE_EQUIPMENT이므로 최신 행을 다시 확인합니다. 이 인자가 없는 종전 호출은 문자열 비교만 수행합니다.
 
 ## 선택형 기록부 가져오기 · #34
 

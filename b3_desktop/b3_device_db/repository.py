@@ -63,6 +63,18 @@ def _valid_utf8_str(val, code="INVALID_TEXT"):
     return val
 
 
+def _read_snapshot(operation):
+    """Keep related reads on one SQLite snapshot, including while another connection merges equipment."""
+    @_db_operation
+    def read(self, *args, **kwargs):
+        if self._db.in_transaction:
+            return operation(self, *args, **kwargs)
+        with self._db:
+            self._db.execute("BEGIN")
+            return operation(self, *args, **kwargs)
+    return read
+
+
 def _valid_sqlite_int(val, *, lo=1, hi=(1 << 62)):
     return type(val) is int and lo <= val <= hi
 
@@ -653,6 +665,8 @@ class SQLiteDeviceRepository:
                     self._db.execute(statement)
                 if "merged_into" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_equipment)")}:
                     self._db.execute("ALTER TABLE field_equipment ADD COLUMN merged_into INTEGER REFERENCES field_equipment(id)")
+                if "identity_revision" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_equipment)")}:
+                    self._db.execute("ALTER TABLE field_equipment ADD COLUMN identity_revision INTEGER NOT NULL DEFAULT 1")
                 chunk_columns = [row['name'] for row in self._db.execute('PRAGMA table_info(exam_chunk_readings)')]
                 if 'review_source' not in chunk_columns:
                     self._db.execute("""ALTER TABLE exam_chunk_readings ADD COLUMN review_source TEXT
@@ -821,7 +835,7 @@ class SQLiteDeviceRepository:
                                (file_sha, page_index)).fetchone()
         return dict(row) if row else None
 
-    @_db_operation
+    @_read_snapshot
     def equipment_record_pages(self, equipment_id: int) -> list[dict]:
         equipment_id = self._canonical_equipment_id(equipment_id)
         return [dict(row) for row in self._db.execute(
@@ -863,7 +877,7 @@ class SQLiteDeviceRepository:
             return self.imported_record_page(file_sha, page_index)
 
     def _equipment_rows(self):
-        return """SELECT f.id AS equipment_id, f.sticker, f.legacy_id,
+        return """SELECT f.id AS equipment_id, f.identity_revision, f.sticker, f.legacy_id,
                   coalesce(d.serial_no,(SELECT CASE WHEN count(DISTINCT p.serial)=1 THEN min(p.serial) END
                       FROM field_record_pages p WHERE p.equipment_id=f.id)) AS manufacturer_serial,
                   coalesce(nullif(f.model,''),d.model_code,'') AS model,
@@ -884,7 +898,8 @@ class SQLiteDeviceRepository:
 
     @_db_operation
     def link_b3_equipment(self, equipment_id: int, b3_equipment_id: int, *,
-                          expected_serial: str, expected_sticker: str | None) -> dict:
+                          expected_serial: str, expected_sticker: str | None,
+                          expected_revision: int | None = None, expected_b3_revision: int | None = None) -> dict:
         """Manually confirm a local row and a B3-backed row refer to one physical device."""
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
@@ -896,16 +911,20 @@ class SQLiteDeviceRepository:
             target_id, old_id = keep["equipment_id"], source["equipment_id"]
             if target_id == old_id:
                 return keep
+            if ((expected_revision is not None and expected_revision != keep["identity_revision"]) or
+                    (expected_b3_revision is not None and expected_b3_revision != source["identity_revision"])):
+                raise DatabaseError("STALE_EQUIPMENT", "Reload both equipment records before linking")
             if keep["legacy_id"] is not None or source["sticker"] is not None:
                 raise DatabaseError("EQUIPMENT_LINK_CONFLICT", "Resolve conflicting device identities first")
             self._db.execute("UPDATE field_equipment SET merged_into=? WHERE merged_into=?", (target_id, old_id))
             self._db.execute("UPDATE field_equipment SET legacy_id=NULL,merged_into=? WHERE id=?", (target_id, old_id))
-            self._db.execute("UPDATE field_equipment SET legacy_id=? WHERE id=?", (source["legacy_id"], target_id))
+            self._db.execute("""UPDATE field_equipment SET legacy_id=?,
+                identity_revision=max(identity_revision,?)+1 WHERE id=?""", (source["legacy_id"],source["identity_revision"],target_id))
             self._db.execute("UPDATE field_record_pages SET equipment_id=? WHERE equipment_id=?", (target_id, old_id))
             self._db.execute("UPDATE field_inspections SET equipment_id=? WHERE equipment_id=?", (target_id, old_id))
             return self.equipment_detail(target_id)
 
-    @_db_operation
+    @_read_snapshot
     def equipment_detail(self, equipment_id: int) -> dict:
         row = self._db.execute(self._equipment_rows() + " WHERE f.id=?", (self._canonical_equipment_id(equipment_id),)).fetchone()
         if row is None:
@@ -944,7 +963,8 @@ class SQLiteDeviceRepository:
             return self.equipment_detail(inserted.lastrowid)
 
     @_db_operation
-    def set_equipment_sticker(self, equipment_id: int, sticker: str, *, expected: str | None) -> dict:
+    def set_equipment_sticker(self, equipment_id: int, sticker: str, *, expected: str | None,
+                              expected_revision: int | None = None) -> dict:
         """Link or correct the sticker on a selected device without changing its manufacturer serial."""
         key = _valid_utf8_str(sticker).strip()
         if not key:
@@ -953,8 +973,9 @@ class SQLiteDeviceRepository:
             self._db.execute("BEGIN IMMEDIATE")
             equipment_id = self._canonical_equipment_id(equipment_id)
             try:
-                changed = self._db.execute("UPDATE field_equipment SET sticker=? WHERE id=? AND sticker IS ?",
-                                           (key, equipment_id, expected))
+                changed = self._db.execute("""UPDATE field_equipment SET sticker=?,identity_revision=identity_revision+1
+                    WHERE id=? AND sticker IS ? AND (? IS NULL OR identity_revision=?)""",
+                    (key,equipment_id,expected,expected_revision,expected_revision))
             except sqlite3.IntegrityError as exc:
                 raise DatabaseError("STICKER_CONFLICT", "Sticker already assigned") from exc
             detail = self.equipment_detail(equipment_id)
