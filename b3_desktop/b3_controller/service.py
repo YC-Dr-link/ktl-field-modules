@@ -476,6 +476,20 @@ class ExamController:
             except Exception as exc:
                 yield {"source": str(source), "page_index": None, "status": "failed", "error": str(exc)}
 
+    def record_candidates(self, manufacturer_serial: str) -> list[int]:
+        return cast(RecordImportIndex,self._repo).record_candidates(manufacturer_serial)
+
+    def imported_record_page(self, file_sha: str, page_index: int) -> dict | None:
+        return cast(RecordImportIndex,self._repo).imported_record_page(file_sha,page_index)
+
+    def equipment_record_pages(self, equipment_id: int) -> list[dict]:
+        return cast(RecordImportIndex,self._repo).equipment_record_pages(equipment_id)
+
+    def confirm_record_page(self, file_sha: str, page_index: int, record: DeviceRecord,
+                            confirmed_dates: Sequence[str], *, equipment_id: int | None = None) -> dict:
+        return cast(RecordImportIndex,self._repo).confirm_record_page(
+            file_sha,page_index,record,confirmed_dates,equipment_id=equipment_id)
+
     def confirm_device(
         self, record: DeviceRecord, past_dates: list[str] | None = None,
         *, selected_candidate: ApprovalCatalogEntry | None = None,

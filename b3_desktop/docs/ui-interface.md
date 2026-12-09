@@ -252,12 +252,12 @@ not_record, needs_serial, needs_check, new_candidate, existing_candidate, alread
 번호 보정은 `controller.preview_record_page(path, index, confirmed_serial="MFG-A", expected_sha=file_sha)`로 한 쪽만 다시 읽습니다.
 미리보기 단계는 기존 장비를 수정하지 않습니다. 다음은 사용자가 날짜와 연결 대상을 확인한 뒤 호출합니다.
 
-    page = repo.confirm_record_page(file_sha, page_index, proposal["record"],
+    page = controller.confirm_record_page(file_sha, page_index, proposal["record"],
                                     confirmed_dates, equipment_id=selected_equipment_id)
 
 기등록 제조번호의 연결 대상을 생략하면 SELECT_EQUIPMENT입니다. 신규 장비만 equipment_id를 생략할 수 있습니다.
 동일 파일 SHA-256 및 페이지의 재접수는 기존 ID를 반환합니다. 새 스캔의 확인 날짜는
-이전 스캔과 구분해 보존합니다. `repo.equipment_record_pages(equipment_id)`는 등록된 쪽의 파일 해시,
+이전 스캔과 구분해 보존합니다. `controller.equipment_record_pages(equipment_id)`는 등록된 쪽의 파일 해시,
 페이지 인덱스, 검수된 필드·날짜를 반환합니다. 재시도 때는 같은 내용의 파일을 사용합니다.
 
 같은 파일·쪽에 이전과 다른 확인 날짜나 필드를 제출하면 PAGE_REVISION_CONFLICT입니다.
