@@ -137,6 +137,33 @@ def test_tag_only_equipment_gets_missing_display_fields_from_earliest_confirmed_
         assert ctl.equipment_detail(other)["model"]=="Manual" and ctl.equipment_detail(other)["name"]=="Name A"
 
 
+def test_confirmed_page_model_stays_searchable_after_first_template_link(tmp_path):
+    from dataclasses import replace
+    from b3_cropper.contracts import TemplateFieldSpec, TemplateSpec
+
+    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+        ctl = ExamController(repo=repo, cropper=None, ocr=None, masker=None, vision=None, exporter=None)
+        device_id = ctl.create_equipment("TAG-1")["equipment_id"]
+        record = DeviceRecord("SER-1", "M-319", "Meter", "", "", "", "")
+        ctl.confirm_record_page("a" * 64, 0, record, [], equipment_id=device_id)
+        assert ctl.equipment_detail(device_id)["model"] == "M-319"
+
+        field = TemplateFieldSpec("value", "Reading", (0.1, 0.2, 0.9, 0.8))
+        ctl.save_serial_template("SER-1", TemplateSpec("lcd", fields=(field,)))
+        target = ctl.equipment_detail(device_id)
+        source, = [row for row in ctl.search_equipment("SER-1") if row["legacy_id"] is not None]
+        assert source["model"] == "UNREGISTERED"
+        ctl.link_b3_equipment(device_id, source["equipment_id"], expected_sticker="TAG-1",
+                              expected_serial="SER-1", expected_revision=target["identity_revision"],
+                              expected_b3_revision=source["identity_revision"])
+        assert ctl.equipment_detail(device_id)["model"] == "M-319"
+        assert [row["equipment_id"] for row in ctl.search_equipment("M-319")] == [device_id]
+
+        ctl.confirm_device(replace(record, model_code="REGISTERED-MODEL"), [])
+        assert ctl.equipment_detail(device_id)["model"] == "REGISTERED-MODEL"
+        assert ctl.search_equipment("M-319") == []
+
+
 def test_page_lookup_overlapping_merge_observes_a_single_snapshot(tmp_path,monkeypatch):
     path=tmp_path/"db"
     rec=DeviceRecord("SER","M","name","","","","")
