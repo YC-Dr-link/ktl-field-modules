@@ -16,7 +16,7 @@ from b3_cropper.contracts import (
 )
 
 from .api_keys import ApiKeyProvider, has_api_key, save_api_key
-from . import review_samples as dataset
+from .review_samples import export_review_samples, save_selected_fields
 from .protocols import (
     InspectionVersionReader, RecordImportIndex, RecordPageCounter, ReviewDatasetRepository,
     DeviceRepository, DocCropper, Exporter, LcdDeviceRepository, LcdDraftDeletion, LocalOCREngine, PhotoMasker,
@@ -685,7 +685,7 @@ class ExamController:
             if not isinstance(session, LcdExamSession):
                 raise ValueError("Supply the LCD session returned by open_lcd_session")
             capture = session.capture_review_pixels
-        return dataset.save_selected_fields(
+        return save_selected_fields(
             self._repo, inspection=inspection, selections=samples, capture=capture,
             reader_version=self._review_reader_version, png_size=self._review_png_size,
             verify_panel_field=self._review_verify_field, format_value=self._exporter.format_value)
@@ -697,7 +697,7 @@ class ExamController:
         return cast(ReviewDatasetRepository, self._repo).review_sample(sample_id)
 
     def export_review_samples(self, sample_ids: Sequence[int], out_path: str | Path) -> Path:
-        return dataset.export_review_samples(self._repo, sample_ids, out_path)
+        return export_review_samples(self._repo, sample_ids, out_path)
 
     def equipment_inspections(self, equipment_id: int) -> list[dict]:
         return cast(InspectionVersionReader,self._repo).equipment_inspections(equipment_id)

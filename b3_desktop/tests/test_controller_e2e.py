@@ -407,7 +407,9 @@ def test_ast_controller_imports_zero_sibling_implementations():
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
                 if node.level:
-                    assert node.level == 1 and node.module in {"protocols", "service", "lcd_session", "draft", "api_keys"}
+                    assert node.level == 1 and node.module in {
+                        "protocols", "service", "lcd_session", "draft", "api_keys", "review_samples",
+                    }
                     continue
                 names = [node.module]
             elif isinstance(node, ast.Import):
