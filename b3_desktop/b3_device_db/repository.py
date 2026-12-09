@@ -782,11 +782,11 @@ class SQLiteDeviceRepository:
             payload["equipment"] = {k: owner[k] for k in ("sticker", "manufacturer_serial", "model", "name")}
             link = self._db.execute("SELECT exam_log_id FROM field_exam_links WHERE visit_id=?", (visit_id,)).fetchone()
             original_export = {}
+            prior_snapshot = self.inspection_version(visit_id)["snapshot"] if latest else {}
             if link:
                 log = self._db.execute("SELECT * FROM exam_logs WHERE id=?", (link[0],)).fetchone()
                 original_export = json.loads(log["export_snapshot_json"] or "{}")
                 effective = dict(results, b3_exam_log_id=link[0])
-                prior_snapshot = self.inspection_version(visit_id)["snapshot"] if latest else {}
                 prior_output = prior_snapshot.get("results", {})
                 # A first confirmation cannot inherit a tentative UI row over the linked B3 output.
                 if (prior_output.get("b3_exam_log_id") != link[0]
@@ -803,8 +803,11 @@ class SQLiteDeviceRepository:
                     if "previous_override" not in effective and "previous_override" in prior_output:
                         effective["previous_override"] = prior_output["previous_override"]
                     payload["export_previous_override"] = original_previous or ""
-            if "previous_override" in payload["results"]:
-                payload["export_previous_override"] = _valid_utf8_str(payload["results"]["previous_override"])
+            elif latest and latest["state"] == "confirmed":
+                previous_results = prior_snapshot["results"]
+                inherited = {k: previous_results[k] for k in ("values","photo_first","previous_override")
+                             if k in previous_results}
+                payload["results"] = {**inherited, **results}
             # Freeze export master values so later OCR, corrections and sticker edits cannot change a reprint.
             legacy = self._db.execute("SELECT approval_no,maker FROM devices WHERE id=?", (owner["legacy_id"],)).fetchone()
             source = dict(legacy) if legacy else {}
@@ -815,6 +818,16 @@ class SQLiteDeviceRepository:
                 row = self._db.execute("SELECT fields_json FROM field_record_pages WHERE id=?", (record_pages[-1],)).fetchone()
                 source = json.loads(row[0])
             payload["equipment"].update({key: source.get(key, "") for key in ("approval_no", "maker")})
+            if (not link and latest and latest["state"] == "confirmed"
+                    and list(record_pages) == prior_snapshot["record_pages"]):
+                # Same document basis. Current directory edits must not change the confirmed CSV columns.
+                payload["equipment"] = prior_snapshot["equipment"]
+                payload["export_previous_override"] = prior_snapshot.get(
+                    "export_previous_override", prior_snapshot["previous_exam"]["date"] or "")
+                if "export_unavailable" in prior_snapshot:
+                    payload["export_unavailable"] = prior_snapshot["export_unavailable"]
+            if "previous_override" in payload["results"]:
+                payload["export_previous_override"] = _valid_utf8_str(payload["results"]["previous_override"])
             payload["previous_exam"] = self.previous_inspection(equipment_id, exam_date, exclude_visit=visit_id)
             version = expected_version + 1
             self._db.execute("INSERT INTO field_inspection_versions VALUES(?,?,?,?,?,?,?)",
@@ -1356,14 +1369,9 @@ class SQLiteDeviceRepository:
                 return self._record_for_exam(prior,None), False
             known = self._record_for_exam(prior, None) if prior else None
             prior_dates = (known.first_exam_date, known.last_exam_date) if known else ()
-            echoed = set(prior_dates) | ({prior["first_exam_date"], prior["last_exam_date"]} if prior else set())
-            offered = [day for day in (record.first_exam_date,record.last_exam_date) if day not in echoed]
-            if prior and self._db.execute("""SELECT 1 FROM field_equipment f JOIN field_inspections i
-                    ON i.equipment_id=f.id JOIN field_inspection_versions v USING(visit_id)
-                    WHERE f.legacy_id=? AND v.state='confirmed' LIMIT 1""", (prior["id"],)).fetchone():
-                # Summaries cached by a caller are not independent observations after a revision exists.
-                # Original registration and explicit page/history dates remain authoritative.
-                offered = []
+            # Only a new, independently supplied registration can introduce dates via record summaries.
+            offered = (record.first_exam_date, record.last_exam_date) if (
+                edit_id is None and (prior is None or not prior["is_registered"])) else ()
             dates = [day for d in (*past_dates, *offered, *prior_dates)
                      if isinstance(d, str) and (day := _date_text(d, strict=True))]
             data.update(first_exam_date=min(dates, default=None), last_exam_date=max(dates, default=None), now=_now())

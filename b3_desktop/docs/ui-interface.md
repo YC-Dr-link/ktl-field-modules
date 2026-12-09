@@ -305,4 +305,6 @@ previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후
 
 회차 CSV의 제조번호 열은 확인한 제조번호만 담습니다. 스티커만 확인했다면 빈칸입니다. B3 로그에 최초 연결·확정 시, 명시한 정정값이 없으면 미연결 초안보다 원본 출력 스냅샷의 첫 사진과 값이 우선합니다. 동결한 출력 둘째 열(대체값 또는 당시에 선택한 직전일)은 현재 계산한 직전 검사일과 별도이며 명시적 정정은 results.previous_override로 보냅니다. 낮은 수준의 record_exam 등록과 일반 사진 배치도 원본 출력 메타데이터를 보존합니다. 원래 메타데이터가 없는 구 로그는 연결·조회할 수 있지만, 당시 CSV를 재현할 근거가 없으면 MISSING_EXPORT_SNAPSHOT입니다. 장비의 최초·최근일은 정정된 출처 기준이고, 단순 기기 정보 수정은 그 날짜를 또 하나의 독립 검사로 등록하지 않습니다. 날짜를 별도로 확인한 경우 past_dates로 전달합니다.
 
-이력에 확정 버전이 있는 장비의 기기정보 재저장은 캐시된 최초·최근일을 독립 검사일로 승격하지 않습니다. 사람이 별도로 확인한 날짜는 confirm_device의 past_dates로 명시합니다. UI는 controller의 equipment_inspections, inspection_version, previous_inspection, save_inspection, export_inspection_versions를 사용합니다.
+기기정보 편집에서 화면에 표시된 최초·최근일은 과거 검사일로 추가하지 않습니다. 확정 회차가 생기기 전에도 동일합니다. 신규 등록 원문에 적힌 최초·최근일과 confirm_device의 past_dates로 직접 확인한 날짜는 보존합니다. UI는 controller의 equipment_inspections, inspection_version, previous_inspection, save_inspection, export_inspection_versions를 사용합니다.
+
+같은 기록부를 사용하는 확정 회차의 날짜 정정은 CSV의 첫 사진명·제조사·승인번호·제조번호·수치와 둘째 열을 직전 확정 버전에서 승계합니다. snapshot.previous_exam은 새 날짜 기준으로 계산한 직전일 후보이며 새 버전의 CSV 둘째 열은 기존 출력값입니다. 해당 열도 정정하려면 확인한 값을 results.previous_override에 명시합니다. 다른 기록부를 새로 선택한 정정은 새 문서의 메타데이터를 사용합니다.

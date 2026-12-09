@@ -214,3 +214,48 @@ def test_old_device_edit_and_retry_cannot_revive_discarded_revision_date(tmp_pat
         assert repo._db.execute("SELECT count(*) FROM field_registered_dates WHERE day='2024-05-20'").fetchone()[0]==0
         ctl.confirm_device(stale_metadata,["2024-05-20"])  # an independent, explicitly confirmed observation
         assert ctl.previous_inspection(eid,"2024-06-01")["date"]=="2024-05-20"
+
+
+def test_metadata_before_first_revision_cannot_copy_cached_interior_exam_date(tmp_path):
+    from dataclasses import replace
+    from b3_controller import ExamController
+    from b3_cropper.contracts import DeviceRecord
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        ctl = ExamController(cropper=None,ocr=None,repo=repo,masker=None,vision=None,exporter=None)
+        record = ctl.confirm_device(DeviceRecord("S","M","N","","","",""), [])
+        eid = record.edit_equipment_id
+        repo.record_exam("S","2024-05-20","p",["1"],{})
+        old, _ = ctl.prepare_session("S")
+        log, = ctl.equipment_inspections(eid)
+        repo.record_exam("S","2024-05-01","p",["1"],{})
+        repo.record_exam("S","2024-06-01","p",["1"],{})
+        ctl.confirm_device(replace(old,maker="New"), [])
+        ctl.save_inspection(eid,"v",expected_version=0,request_key="correct",state="confirmed",exam_date="2024-05-10",
+                            photos=["p"],record_pages=[],results={"b3_exam_log_id":log["b3_exam_log_id"]})
+        assert ctl.previous_inspection(eid,"2024-05-25")["date"]=="2024-05-10"
+        ctl.confirm_device(old,["2024-05-20"])
+        assert ctl.previous_inspection(eid,"2024-05-25")["date"]=="2024-05-20"
+
+
+def test_unlinked_date_only_revision_preserves_frozen_csv_but_recomputes_candidate(tmp_path):
+    import csv
+    from dataclasses import replace
+    from b3_controller import ExamController
+    from b3_cropper.contracts import DeviceRecord
+    from b3_exporter import CsvTxtExporter
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        ctl = ExamController(cropper=None,ocr=None,repo=repo,masker=None,vision=None,exporter=CsvTxtExporter())
+        record = ctl.confirm_device(DeviceRecord("S","M","N","Maker A","No A","",""), ["2025-01-10"])
+        visit = dict(equipment_id=record.edit_equipment_id,visit_id="v",expected_version=0,request_key="one",
+                     state="confirmed",exam_date="2025-03-01",photos=["p"],record_pages=[],
+                     results={"values":["4"],"photo_first":"first.png"})
+        ctl.save_inspection(**visit)
+        ctl.confirm_device(replace(record,maker="Maker B",approval_no="No B"), ["2025-02-20"])
+        corrected = ctl.save_inspection(**dict(visit,expected_version=1,request_key="two",
+                                              exam_date="2025-03-02",results={}))
+        assert corrected["snapshot"]["previous_exam"]["date"]=="2025-02-20"
+        with ctl.export_inspection_versions([("v",1),("v",2)],tmp_path/"both.csv").open(encoding="utf-8-sig",newline="") as f:
+            assert list(csv.reader(f))==[["first.png","2025-01-10","No A","Maker A","S","4"]]*2
+        ctl.save_inspection(**dict(visit,expected_version=2,request_key="three",results={"previous_override":"2025-02-20"}))
+        with ctl.export_inspection_versions([("v",3)],tmp_path/"corrected.csv").open(encoding="utf-8-sig",newline="") as f:
+            assert next(csv.reader(f))[1:4]==["2025-02-20","No A","Maker A"]
