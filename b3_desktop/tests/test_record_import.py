@@ -22,8 +22,11 @@ def test_reviewed_import_and_partial_retry(tmp_path):
         controller = Controller(cropper=Cropper(), repo=repo, ocr=None, vision=None, masker=None, exporter=None)
         first, second = controller.preview_record_files([fake])
         assert first["status"] == "existing_candidate" and second["status"] == "failed"
-        page = repo.confirm_record_page(first["file_sha"], 0, record, ["2024-01-01"],
+        page = controller.confirm_record_page(first["file_sha"], 0, record, ["2024-01-01"],
                                         equipment_id=manual["equipment_id"])
+        assert controller.imported_record_page(first["file_sha"],0)==page
+        assert controller.equipment_record_pages(manual["equipment_id"])==[page]
+        assert controller.record_candidates("SER")==[manual["equipment_id"]]
         assert list(controller.preview_record_files([fake]))[0]["status"] == "already_imported"
         assert repo.confirm_record_page(first["file_sha"], 0, record, ["2024-01-01"])["id"] == page["id"]
         with pytest.raises(DatabaseError) as exc:
