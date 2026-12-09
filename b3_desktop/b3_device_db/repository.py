@@ -444,7 +444,7 @@ def _prefer_company(rows, maker):
 
 
 def _record(row):
-    fields = {field: row[field] for field in DeviceRecord.__dataclass_fields__ if field != "extra_fields"}
+    fields = {field: row[field] for field in DeviceRecord.__dataclass_fields__ if field in row.keys()}
     extra = row["extra_fields_json"]
     return DeviceRecord(**fields, extra_fields=json.loads(extra) if extra is not None else None)
 
@@ -669,6 +669,14 @@ class SQLiteDeviceRepository:
                     self._db.execute("ALTER TABLE field_equipment ADD COLUMN merged_into INTEGER REFERENCES field_equipment(id)")
                 if "identity_revision" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_equipment)")}:
                     self._db.execute("ALTER TABLE field_equipment ADD COLUMN identity_revision INTEGER NOT NULL DEFAULT 1")
+                if "record_serial" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_equipment)")}:
+                    self._db.execute("ALTER TABLE field_equipment ADD COLUMN record_serial TEXT")
+                    self._db.execute("""UPDATE field_equipment SET record_serial=(
+                        SELECT CASE WHEN count(DISTINCT p.serial)=1 THEN min(p.serial) END
+                        FROM field_record_pages p WHERE p.equipment_id=field_equipment.id) WHERE legacy_id IS NULL""")
+                self._db.execute("""CREATE VIEW IF NOT EXISTS field_editable_devices AS
+                    SELECT d.*, f.id AS edit_equipment_id, f.identity_revision AS edit_revision
+                    FROM devices d JOIN field_equipment f ON f.legacy_id=d.id""")
                 self._db.execute("""CREATE TRIGGER IF NOT EXISTS field_identity_on_serial_change
                     AFTER UPDATE OF serial_no ON devices WHEN OLD.serial_no <> NEW.serial_no
                     BEGIN UPDATE field_equipment SET identity_revision=identity_revision+1 WHERE legacy_id=NEW.id; END""")
@@ -845,8 +853,11 @@ class SQLiteDeviceRepository:
     @_db_operation
     def record_candidates(self, serial: str) -> list[int]:
         return [row[0] for row in self._db.execute("""
-            SELECT f.id FROM field_equipment f JOIN devices d ON d.id=f.legacy_id WHERE d.serial_no=?
-            UNION SELECT equipment_id FROM field_record_pages WHERE serial=? ORDER BY 1""", (serial, serial))]
+            SELECT f.id FROM field_equipment f LEFT JOIN devices d ON d.id=f.legacy_id
+            WHERE f.merged_into IS NULL AND (coalesce(d.serial_no,f.record_serial)=?
+                OR (f.legacy_id IS NULL AND f.record_serial IS NULL AND EXISTS (
+                    SELECT 1 FROM field_record_pages p WHERE p.equipment_id=f.id AND p.serial=?)))
+            ORDER BY f.id""", (serial, serial))]
 
     @_db_operation
     def imported_record_page(self, file_sha: str, page_index: int) -> dict | None:
@@ -869,6 +880,8 @@ class SQLiteDeviceRepository:
         serial = _valid_utf8_str(record.serial_no).strip()
         if not serial:
             raise DatabaseError("INVALID_SERIAL", "Confirm the serial before linking")
+        fields = asdict(record)
+        del fields["edit_equipment_id"], fields["edit_revision"]
         try:
             dates = sorted({date.fromisoformat(day).isoformat() for day in confirmed_dates})
         except (TypeError, ValueError) as exc:
@@ -881,7 +894,7 @@ class SQLiteDeviceRepository:
             if prior:
                 if prior["serial"] != serial or equipment_id not in (None, prior["equipment_id"]):
                     raise DatabaseError("PAGE_CONFLICT", "Page already linked to a different device")
-                if json.loads(prior["fields_json"]) != asdict(record) or json.loads(prior["dates_json"]) != dates:
+                if json.loads(prior["fields_json"]) != fields or json.loads(prior["dates_json"]) != dates:
                     raise DatabaseError("PAGE_REVISION_CONFLICT", "Reviewed page contents changed; reload the saved page")
                 return prior
             if equipment_id is None:
@@ -889,16 +902,23 @@ class SQLiteDeviceRepository:
                     raise DatabaseError("SELECT_EQUIPMENT", "Confirm which existing equipment owns the page")
                 equipment_id = self._db.execute("INSERT INTO field_equipment(model,name) VALUES(?,?)",
                                                 (record.model_code, record.device_name)).lastrowid
-            self.equipment_detail(equipment_id)
+            owner = self.equipment_detail(equipment_id)
+            if owner["manufacturer_serial"] not in (None, serial) or owner["record_serial_conflict"]:
+                raise DatabaseError("EQUIPMENT_SERIAL_CONFLICT", "Resolve the manufacturer serial before attaching this page")
+            if not self._db.execute("SELECT 1 FROM field_record_pages WHERE equipment_id=? AND serial=?",
+                                    (equipment_id, serial)).fetchone():
+                self._db.execute("""UPDATE field_equipment SET record_serial=CASE WHEN legacy_id IS NULL THEN ? END,
+                    identity_revision=identity_revision+1 WHERE id=?""", (serial, equipment_id))
             self._db.execute("""INSERT INTO field_record_pages
                 (file_sha,page_index,equipment_id,serial,fields_json,dates_json) VALUES(?,?,?,?,?,?)""",
-                (file_sha, page_index, equipment_id, serial, _json(asdict(record)), _json(dates)))
+                (file_sha, page_index, equipment_id, serial, _json(fields), _json(dates)))
             return self.imported_record_page(file_sha, page_index)
 
     def _equipment_rows(self):
         return """SELECT f.id AS equipment_id, f.identity_revision, f.sticker, f.legacy_id,
-                  coalesce(d.serial_no,(SELECT CASE WHEN count(DISTINCT p.serial)=1 THEN min(p.serial) END
-                      FROM field_record_pages p WHERE p.equipment_id=f.id)) AS manufacturer_serial,
+                  coalesce(d.serial_no,f.record_serial) AS manufacturer_serial,
+                  (d.id IS NULL AND f.record_serial IS NULL AND EXISTS (
+                      SELECT 1 FROM field_record_pages p WHERE p.equipment_id=f.id)) AS record_serial_conflict,
                   coalesce(nullif(f.model,''),d.model_code,'') AS model,
                   coalesce(nullif(f.name,''),d.device_name,'') AS name,
                   (SELECT max(day) FROM field_all_date_sources WHERE equipment_id=f.id) AS recent_exam_date,
@@ -935,6 +955,8 @@ class SQLiteDeviceRepository:
                 return keep
             if keep["legacy_id"] is not None or source["sticker"] is not None:
                 raise DatabaseError("EQUIPMENT_LINK_CONFLICT", "Resolve conflicting device identities first")
+            if keep["record_serial_conflict"] or keep["manufacturer_serial"] not in (None, expected_serial):
+                raise DatabaseError("EQUIPMENT_SERIAL_CONFLICT", "Resolve conflicting manufacturer serials before linking")
             self._db.execute("UPDATE field_equipment SET merged_into=? WHERE merged_into=?", (target_id, old_id))
             self._db.execute("UPDATE field_equipment SET legacy_id=NULL,merged_into=? WHERE id=?", (target_id, old_id))
             self._db.execute("""UPDATE field_equipment SET legacy_id=?,
@@ -963,8 +985,8 @@ class SQLiteDeviceRepository:
         key = _valid_utf8_str(query).strip()
         rows = self._db.execute("SELECT * FROM (" + self._equipment_rows() + """)
             WHERE instr(coalesce(sticker,''),?) OR instr(coalesce(manufacturer_serial,''),?)
-               OR instr(model,?) OR instr(name,?) OR equipment_id IN
-               (SELECT p.equipment_id FROM field_record_pages p WHERE instr(p.serial,?))
+               OR instr(model,?) OR instr(name,?) OR (record_serial_conflict AND equipment_id IN
+               (SELECT p.equipment_id FROM field_record_pages p WHERE instr(p.serial,?)))
                OR ?='' ORDER BY equipment_id""", (key,) * 6)
         return [dict(row) for row in rows]
 
@@ -1116,7 +1138,7 @@ class SQLiteDeviceRepository:
         return self._device_by_serial(serial_no.strip())
 
     def _device_row(self, serial):
-        return self._db.execute("SELECT * FROM devices WHERE serial_no=?", (serial,)).fetchone()
+        return self._db.execute("SELECT * FROM field_editable_devices WHERE serial_no=?", (serial,)).fetchone()
 
     def _ensure_device_row(self, serial, default_model_code="UNREGISTERED"):
         row = self._device_row(serial)
@@ -1284,10 +1306,10 @@ class SQLiteDeviceRepository:
     def search(self, query: str) -> list[DeviceRecord]:
         query = query.strip()
         if not query:
-            rows = self._db.execute("SELECT * FROM devices ORDER BY updated_at DESC, id DESC")
+            rows = self._db.execute("SELECT * FROM field_editable_devices ORDER BY updated_at DESC, id DESC")
         else:
             rows = self._db.execute("""
-                SELECT * FROM devices
+                SELECT * FROM field_editable_devices
                 WHERE instr(lower(serial_no), lower(:q)) OR instr(lower(model_code), lower(:q))
                    OR instr(lower(device_name), lower(:q)) OR instr(lower(maker), lower(:q))
                 ORDER BY CASE WHEN serial_no=:q COLLATE NOCASE THEN 0
@@ -1303,6 +1325,7 @@ class SQLiteDeviceRepository:
         if not isinstance(record, DeviceRecord) or not (_nonblank(record.serial_no) and _nonblank(record.model_code)):
             raise DatabaseError("INVALID_RECORD", "일련번호와 모델명이 필요함")
         data = asdict(record)
+        edit_id, edit_revision = data.pop("edit_equipment_id"), data.pop("edit_revision")
         extra = data.pop("extra_fields")
         if (extra is not None and not _string_map(extra)) or not isinstance(past_dates, (tuple, list)):
             raise DatabaseError("INVALID_RECORD", "잘못된 기기 필드")
@@ -1322,6 +1345,11 @@ class SQLiteDeviceRepository:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             prior = self._device_row(data["serial_no"])
+            if (edit_id is not None or edit_revision is not None) and (
+                not _valid_sqlite_int(edit_id) or not _valid_sqlite_int(edit_revision) or prior is None
+                or (edit_id, edit_revision) != (prior["edit_equipment_id"], prior["edit_revision"])
+            ):
+                raise DatabaseError("STALE_EQUIPMENT", "Reload equipment before saving its details")
             if prior is not None and prior["is_registered"] and not overwrite_existing:
                 return self._record_for_exam(prior,None), False
             known = self._record_for_exam(prior, None) if prior else None
@@ -1348,7 +1376,7 @@ class SQLiteDeviceRepository:
                     last_exam_date=excluded.last_exam_date, extra_fields_json=excluded.extra_fields_json,
                     updated_at=excluded.updated_at, is_registered=1
             """, data)
-            saved = self._db.execute("SELECT * FROM devices WHERE serial_no=?", (data["serial_no"],)).fetchone()
+            saved = self._device_row(data["serial_no"])
             observed = {d for value in (*past_dates,*offered)
                         if isinstance(value,str) and (d := _date_text(value, strict=True))}
             self._db.executemany("INSERT OR IGNORE INTO field_registered_dates VALUES(?,?)",
@@ -1369,9 +1397,17 @@ class SQLiteDeviceRepository:
                 if not _valid_sqlite_int(equipment_id) or not _valid_sqlite_int(expected_revision):
                     raise DatabaseError("INVALID_REVISION", "Supply both equipment ID and revision")
                 owner = self.equipment_detail(equipment_id)
-                if (owner["legacy_id"] is None or owner["manufacturer_serial"] != old
+                ambiguous_match = owner["record_serial_conflict"] and self._db.execute(
+                    "SELECT 1 FROM field_record_pages WHERE equipment_id=? AND serial=?",
+                    (owner["equipment_id"], old)).fetchone()
+                if ((owner["manufacturer_serial"] != old and not ambiguous_match)
                         or owner["identity_revision"] != expected_revision):
                     raise DatabaseError("STALE_EQUIPMENT", "Reload equipment before changing manufacturer serial")
+                if owner["legacy_id"] is None:
+                    if old != new or ambiguous_match:
+                        self._db.execute("""UPDATE field_equipment SET record_serial=?,identity_revision=identity_revision+1
+                            WHERE id=?""", (new, owner["equipment_id"]))
+                    return
             try:
                 changed = self._db.execute("UPDATE devices SET serial_no=?, updated_at=? WHERE serial_no=?",
                                            (new, _now(), old))

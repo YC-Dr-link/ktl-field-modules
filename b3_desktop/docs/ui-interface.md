@@ -236,6 +236,16 @@ UI는 기존 ExamController(아래 ctl) 인스턴스를 공유합니다.
 를 호출합니다. 스티커 행이 대표 ID이며 이전 B3 대장 ID로도 대표 행을 열 수 있습니다.
 확인 당시의 번호가 바뀌었거나 두 행에 서로 다른 스티커 또는 B3 장비가 있으면 처리를 중단합니다.
 UI는 상세 조회의 identity_revision을 수정 요청의 expected_revision에 함께 보내야 합니다.
+기존 장비의 기기정보 편집은 prepare_session/search_devices로 받은 DeviceRecord의 edit_equipment_id와
+edit_revision을 유지한 채 confirm_device로 저장합니다. dataclasses.replace는 두 값을 보존합니다.
+편집 도중 제조번호가 변경되거나 장비가 연결되면 STALE_EQUIPMENT를 반환합니다. 두 값이 없는
+새 DeviceRecord는 새 기록부에서 직접 입력한 등록 자료로 처리합니다.
+장비 대장의 제조번호와 기록부의 최초 확정 원문은 별도로 보존합니다. 기록부로 최초 확인한
+제조번호도 장비의 identity_revision을 올립니다. 기록부로만 등록한 장비도 같은 update_serial
+호출로 현재 제조번호를 정정할 수 있으며 검색·상세·기록부 후보에 새 번호가 반영됩니다.
+다른 제조번호로 승인된 두 대장의 연결은 최신 버전에서도 EQUIPMENT_SERIAL_CONFLICT입니다.
+잘못 읽은 대장의 제조번호를 사람이 먼저 정정한 다음 연결합니다. 기존 복수 번호를 가진
+대장은 record_serial_conflict가 참이므로 원본 쪽들을 확인한 뒤 그중 하나를 old로 지정합니다.
 연결 시 상대 행의 expected_b3_revision도 전달합니다. A→B→A 뒤 늦게 도착한 요청은
 STALE_EQUIPMENT이므로 최신 행을 다시 확인합니다. 이 인자가 없는 종전 호출은 문자열 비교만 수행합니다.
 
