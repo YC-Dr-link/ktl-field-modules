@@ -231,6 +231,11 @@ controller = ExamController(
 연결합니다. 번호 정정은 기존 번호를 expected에 보냅니다. 중복은 STICKER_CONFLICT,
 오래된 수정은 STALE_EQUIPMENT입니다. 두 번호가 같은 문자열이어도 자동 병합하지 않습니다.
 
+스티커로 만든 장비와 B3 제조번호로 만든 장비가 둘 다 있으면 운영자가 두 행을 확인하고
+`repo.link_b3_equipment(스티커행ID, B3행ID, expected_sticker="TAG-A", expected_serial="MFG-A")`
+를 호출합니다. 스티커 행이 대표 ID이며 이전 B3 대장 ID로도 대표 행을 열 수 있습니다.
+확인 당시의 번호가 바뀌었거나 두 행에 서로 다른 스티커 또는 B3 장비가 있으면 처리를 중단합니다.
+
 ## 선택형 기록부 가져오기 · #34
 
 장비만 먼저 만들고 기록부는 나중에 연결할 수 있습니다. 기존 ingest_pdf 계약은 유지합니다.
