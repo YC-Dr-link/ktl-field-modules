@@ -1117,9 +1117,11 @@ class SQLiteDeviceRepository:
                   coalesce(d.serial_no,f.record_serial) AS manufacturer_serial,
                   (d.id IS NULL AND f.record_serial IS NULL AND EXISTS (
                       SELECT 1 FROM field_record_pages p WHERE p.equipment_id=f.id)) AS record_serial_conflict,
-                  coalesce(nullif(f.model,''),nullif(d.model_code,''),(SELECT json_extract(p.fields_json,'$.model_code')
+                  coalesce(nullif(f.model,''),
+                      CASE WHEN d.is_registered=1 OR d.model_code<>'UNREGISTERED' THEN nullif(d.model_code,'') END,
+                      (SELECT json_extract(p.fields_json,'$.model_code')
                       FROM field_record_pages p WHERE p.equipment_id=f.id AND trim(json_extract(p.fields_json,'$.model_code')) != ''
-                      ORDER BY p.id LIMIT 1),'') AS model,
+                      ORDER BY p.id LIMIT 1),d.model_code,'') AS model,
                   coalesce(nullif(f.name,''),nullif(d.device_name,''),(SELECT json_extract(p.fields_json,'$.device_name')
                       FROM field_record_pages p WHERE p.equipment_id=f.id AND trim(json_extract(p.fields_json,'$.device_name')) != ''
                       ORDER BY p.id LIMIT 1),'') AS name,
