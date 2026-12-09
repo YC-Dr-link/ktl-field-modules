@@ -284,33 +284,46 @@ previous_inspection은 기준일 전의 최댓값과 그 날짜의 자료별 후
 
 ## 검수 LCD 샘플 선택 수집 · #36
 
-`repo.set_ocr_collection(True)`로 로컬 자료 수집을 켭니다. 기본값은 꺼짐이며 기존 판독,
-검수·확정 함수나 CSV를 대체하지 않습니다. 꺼도 이전 샘플은 유지됩니다.
+기본 수집값은 꺼짐입니다. 기존 B3의 칸 PNG·검수 이력·CSV/TXT 저장은 그대로 유지합니다.
+수집을 켜는 쪽은 **사람이 수정한 같은 화면의 이미지와 텍스트**를 검수 확정 시 아래 로컬 API로 전달합니다.
+0.1.3 배포 앱의 화면 연결은 별도 통합 작업입니다. 네트워크·외부 AI가 필요하지 않습니다.
 
-    from b3_controller.review_samples import collect_review_sample, export_review_samples
-    from b3_cropper.svd_tile import png_size
-    sid = collect_review_sample(repo, visit_id=visit_id, version=confirmed_version,
-        photo=photo_id, screen="cal", field="mass", reader_version="reader-build-1",
-        source_size=(1200, 800), panel_box=(100, 120, 700, 440), panel_png=panel_png,
-        field_box=(100, 20, 220, 80), field_png=field_png, review_source="human_edited",
-        ocr_text="0.883", confirmed_text="0.882", output_value="882", position_reliable=True,
-        png_size=png_size)
-    rows = repo.review_samples(visit_id, confirmed_version)
-    if sid is not None:
-        export_review_samples(repo, [sid], selected_zip_path)
+    from b3_controller.review_samples import save_reviewed_inspection, export_review_samples
+    from b3_cropper.svd_tile import png_size, verify_panel_field
+    from b3_exporter.writer import format_value
+    repo.set_ocr_collection(True)
+    visit = dict(equipment_id=id, visit_id=visit_id, expected_version=0, request_key=request_id,
+                 state="confirmed", exam_date="2026-01-01", photos=[photo_id], record_pages=[],
+                 results={"photo_first":"first.png", "values":["882"]})
+    evidence = dict(value_index=0, photo=photo_id, screen="cal", field="mass", reader_version="build-1",
+                    source_size=(1200,800), panel_box=(100,120,700,440), panel_png=panel_png,
+                    field_box=(100,20,220,80), field_png=field_png, review_source="human_edited",
+                    ocr_text="0.883", confirmed_text="0.882", output_value="882",
+                    convert="x1000", position_reliable=True, png_size=png_size, format_value=format_value,
+                    verify_panel_field=verify_panel_field)
+    confirmed = save_reviewed_inspection(repo, inspection=visit, samples=[evidence])
+    samples = repo.review_samples(visit_id, confirmed["version"])
+    export_review_samples(repo, [samples[0]["id"]], selected_zip_path)
 
-앱 판독기는 기존 검수 저장 후 이 API를 호출합니다. photo는 해당 확정 버전 photos에 이미 있는 ID입니다.
-panel_box는 원본 사진, field_box는 넘긴 패널 PNG 기준의 정수 LTRB(우·하한 미포함)입니다.
-회전·정렬된 패널은 그 패널에 맞춘 field_box를 공급해야 합니다. 좌표를 추정해 채우지 않습니다.
-판독기 버전은 앱에서 전달하며 템플릿 버전으로 대체하지 않습니다. 정확한 자리와 사람이 본 값이
-있는 경우에만 human_approved / human_edited로 수집합니다. 부적격·꺼짐은 None입니다.
-확정·수집 사이 중단 시 같은 회차·버전·사진·화면·필드로 다시 호출합니다. 같은 데이터면 같은 ID,
-내용이 다르면 SAMPLE_CONFLICT이며 정정 회차 버전에 새로 수집합니다.
-
-B3 LCD 경로는 `collect_b3_chunk(repo, exam_log_id=..., chunk_id=..., visit_id=..., version=...,
-screen=..., reader_version=..., source_size=..., panel_box=..., field_box=..., panel_png=...,
-output_value=..., position_reliable=True, png_size=png_size)`를 사용합니다. 회차 확정 때
-`results["b3_exam_log_id"]`에 B3 확정 로그 ID를 기록합니다. 확정한 칸 PNG·OCR·최종 텍스트와
-검수 출처는 기존 DB에서 재사용합니다. 회차 photos에 원본 SHA-256을 넣고, 저장 당시의
-전체 패널은 판독 시점에 보관해 전달합니다. ZIP은 manifest.json과 images/{sha256}.png로 구성됩니다.
-UI에서 선택한 샘플만 포함하며 일반 업무 출력 형식은 그대로 유지합니다.
+- value_index는 같은 버전의 results.values에서 해당 칸의 위치입니다. convert는 기존 format_value의
+  number/x1000 규칙입니다. 화면 원문·확정 텍스트·변환값을 구분하며 변환값 불일치는 거절합니다.
+- source_size·panel_box는 원본 사진, field_box는 패널 PNG의 반열린 정수 LTRB 좌표입니다.
+  일반 앱은 같은 패널의 실제 필드 영역과 필드 PNG의 픽셀이 일치해야 합니다. 자동 승인과
+  위치를 신뢰할 수 없는 칸은 학습 샘플에서 제외합니다. 판독기 버전은 호출자가 제공합니다.
+- save_reviewed_inspection이 확정 버전과 선택 이미지·SHA·좌표·검수 출처를 SQLite 한 트랜잭션으로
+  기록합니다. 실패하면 부분 저장하지 않습니다. 정정 시 같은 visit_id, 새로운 request_key,
+  expected_version과 새 화면 확정값을 사용합니다. 같은 요청을 재시도할 때 입력은 유지합니다.
+- B3는 값을 표시한 당시 패널을 보존해 evidence.panel_png로 넘기고, field_png는 get_chunk_png로
+  읽습니다. evidence에는 b3_chunk_id를, 최초 확정 results에는 b3_exam_log_id를 추가합니다.
+  이 경우 필드 PNG는 원래의 정렬·확대한 칸일 수 있으므로 실제 B3 로그의 소유자·사진 SHA·
+  필드키·OCR 원문·칸 PNG를 대조합니다. 원본 사진과 rectified 패널의 관계는 판독기에서
+  보장해야 합니다. 신규 B3 샘플은 원래 칸에 FK 참조를 두며 별도 필드 PNG 사본이 필요하지 않습니다.
+- 재조회/추출에는 계측값을 재계산하지 않습니다. 확정 때 고정한 텍스트와 이미지 해시를
+  사용합니다. 기존 칸을 참조하는 정정본도 정정 버전의 사람 확정값·출력값을 사용합니다.
+  이미 증거가 고정된 B3 버전은 `collect_b3_chunk(repo, exam_log_id=..., chunk_id=...,
+  visit_id=..., version=..., panel_png=..., png_size=png_size, format_value=format_value)`로
+  재시도할 수 있습니다. 현재 버전에 대응하는 근거가 없는 과거 자료는 원본 칸을 임의로
+  정답으로 간주하지 않습니다. 기존 샘플은 조회되지만 revision_verified=False이면 ZIP 추출 전
+  새 버전으로 다시 확인해야 합니다.
+- ZIP은 manifest.json 및 images/{sha256}.png입니다. 선택한 자료만 포함하며 기존 출력은
+  export_inspection_versions 또는 종전 B3 출력 경로에서 계속 생성합니다.

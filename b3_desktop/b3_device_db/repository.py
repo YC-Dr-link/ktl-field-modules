@@ -652,6 +652,8 @@ class SQLiteDeviceRepository:
                     self._db.execute(_chunk_table_sql((*_GATE_VERDICTS, *retained)))
                 for statement in _LCD_SCHEMA:
                     self._db.execute(statement)
+                if "chunk_ref" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_ocr_images)")}:
+                    self._db.execute("ALTER TABLE field_ocr_images ADD COLUMN chunk_ref INTEGER REFERENCES exam_chunk_readings(id)")
                 if "merged_into" not in {r["name"] for r in self._db.execute("PRAGMA table_info(field_equipment)")}:
                     self._db.execute("ALTER TABLE field_equipment ADD COLUMN merged_into INTEGER REFERENCES field_equipment(id)")
                 chunk_columns = [row['name'] for row in self._db.execute('PRAGMA table_info(exam_chunk_readings)')]
@@ -708,28 +710,49 @@ class SQLiteDeviceRepository:
         return bool(row and row[0])
 
     @_db_operation
-    def _store_review_sample(self, visit_id, version, photo, screen, field, panel_png, field_png, metadata):
+    def _store_review_sample(self, visit_id, version, descriptor, panel_png, field_png):
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
             if not self.ocr_collection_enabled():
                 return None
             visit = self.inspection_version(visit_id, version)
-            if visit["state"] != "confirmed" or photo not in visit["snapshot"]["photos"]:
-                raise DatabaseError("INVALID_SAMPLE_LINK", "Confirm this revision and link the source photo first")
-            panel_sha, field_sha = [hashlib.sha256(image).hexdigest() for image in (panel_png, field_png)]
-            encoded = json.dumps(metadata, sort_keys=True, ensure_ascii=False, allow_nan=False)
-            key = (visit_id, version, photo, screen, field)
-            prior = self._db.execute("""SELECT * FROM field_ocr_samples WHERE visit_id=? AND version=?
-                AND photo=? AND screen=? AND field=?""", key).fetchone()
-            if prior:
-                if (prior["panel_sha"], prior["field_sha"], prior["metadata"]) != (panel_sha, field_sha, encoded):
-                    raise DatabaseError("SAMPLE_CONFLICT", "Store corrections in a new inspection revision")
-                return prior["id"]
-            self._db.executemany("INSERT OR IGNORE INTO field_ocr_images VALUES(?,?)",
-                                 [(panel_sha, panel_png), (field_sha, field_png)])
-            return self._db.execute("""INSERT INTO field_ocr_samples
-                (visit_id,version,photo,screen,field,metadata,panel_sha,field_sha)
-                VALUES(?,?,?,?,?,?,?,?)""", (*key, encoded, panel_sha, field_sha)).lastrowid
+            return self._store_confirmed_field(visit, descriptor, panel_png, field_png)
+
+    def _store_confirmed_field(self, visit, descriptor, panel_png, field_png):
+        snapshot = visit["snapshot"]
+        if (visit["state"] != "confirmed" or descriptor not in snapshot["results"].get("review_fields", [])
+                or descriptor["photo"] not in snapshot["photos"]):
+            raise DatabaseError("SAMPLE_CONFLICT", "Sample does not match the confirmed revision")
+        meta = descriptor["metadata"]
+        if not descriptor["position_reliable"] or meta["review_source"] not in ("human_approved", "human_edited"):
+            return None
+        panel_sha, field_sha = (hashlib.sha256(image).hexdigest() for image in (panel_png, field_png))
+        if (panel_sha, field_sha) != (descriptor["panel_sha"], descriptor["field_sha"]):
+            raise DatabaseError("SAMPLE_CONFLICT", "Image differs from the confirmed evidence")
+        key = (visit["visit_id"], visit["version"], descriptor["photo"], descriptor["screen"], descriptor["field"])
+        chunk_ref = descriptor.get("b3_chunk_id")
+        if chunk_ref is not None:
+            chunk = self._db.execute("""SELECT c.chunk_png,c.source_sha256,c.field_key,c.exam_log_id,c.device_id,c.ai_raw_value
+                FROM exam_chunk_readings c WHERE c.id=?""", (chunk_ref,)).fetchone()
+            if (not chunk or chunk["exam_log_id"] != snapshot["results"].get("b3_exam_log_id")
+                    or chunk["device_id"] != self.equipment_detail(visit["equipment_id"])["legacy_id"]
+                    or chunk["source_sha256"] != key[2] or chunk["field_key"] != key[4] or chunk["chunk_png"] != field_png
+                    or (chunk["ai_raw_value"] or "") != meta["ocr_text"]):
+                raise DatabaseError("INVALID_SAMPLE_LINK", "B3 field belongs to a different image or inspection")
+        encoded = json.dumps(meta, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        prior = self._db.execute("""SELECT * FROM field_ocr_samples WHERE visit_id=? AND version=?
+            AND photo=? AND screen=? AND field=?""", key).fetchone()
+        if prior:
+            if (prior["panel_sha"], prior["field_sha"], prior["metadata"]) != (panel_sha, field_sha, encoded):
+                raise DatabaseError("SAMPLE_CONFLICT", "Store corrections in a new inspection revision")
+            return prior["id"]
+        # A B3 reference keeps its original PNG alive under a foreign key without copying it.
+        self._db.execute("INSERT OR IGNORE INTO field_ocr_images(sha256,png,chunk_ref) VALUES(?,?,?)",
+                         (field_sha, b"" if chunk_ref else field_png, chunk_ref))
+        self._db.execute("INSERT OR IGNORE INTO field_ocr_images(sha256,png) VALUES(?,?)", (panel_sha, panel_png))
+        return self._db.execute("""INSERT INTO field_ocr_samples
+            (visit_id,version,photo,screen,field,metadata,panel_sha,field_sha)
+            VALUES(?,?,?,?,?,?,?,?)""", (*key, encoded, panel_sha, field_sha)).lastrowid
 
     @_db_operation
     def review_samples(self, visit_id: str, version: int) -> list[dict]:
@@ -739,13 +762,20 @@ class SQLiteDeviceRepository:
 
     @_db_operation
     def review_sample(self, sample_id: int) -> dict:
-        row = self._db.execute("""SELECT s.*,i.equipment_id,p.png AS panel_png,f.png AS field_png
+        row = self._db.execute("""SELECT s.*,i.equipment_id,coalesce(pc.chunk_png,p.png) AS panel_png,
+            coalesce(fc.chunk_png,f.png) AS field_png
             FROM field_ocr_samples s JOIN field_inspections i USING(visit_id)
             JOIN field_ocr_images p ON s.panel_sha=p.sha256 JOIN field_ocr_images f ON s.field_sha=f.sha256
+            LEFT JOIN exam_chunk_readings pc ON pc.id=p.chunk_ref LEFT JOIN exam_chunk_readings fc ON fc.id=f.chunk_ref
             WHERE s.id=?""", (sample_id,)).fetchone()
         if not row:
             raise DatabaseError("SAMPLE_NOT_FOUND", "Unknown sample")
-        return {**dict(row), "metadata": json.loads(row["metadata"])}
+        sample = {**dict(row), "metadata": json.loads(row["metadata"])}
+        visit = self.inspection_version(row["visit_id"], row["version"])
+        sample["revision_verified"] = any(
+            all(desc.get(k) == sample[k] for k in ("photo", "screen", "field", "panel_sha", "field_sha", "metadata"))
+            for desc in visit["snapshot"]["results"].get("review_fields", []))
+        return sample
 
     @_db_operation
     def inspection_version(self, visit_id: str, version: int | None = None) -> dict:
@@ -761,7 +791,7 @@ class SQLiteDeviceRepository:
     @_db_operation
     def save_inspection(self, equipment_id: int, visit_id: str, *, expected_version: int, request_key: str,
                         state: str, exam_date: str | None, photos: Sequence[str], record_pages: Sequence[int],
-                        results: dict) -> dict:
+                        results: dict, _sample_inputs=()) -> dict:
         """Compare-and-swap an immutable draft, confirmation or correction. A read is sufficient to re-export."""
         if not (_nonblank(visit_id) and _nonblank(request_key) and _valid_sqlite_int(expected_version, lo=0)):
             raise DatabaseError("INVALID_INSPECTION", "Supply stable visit and request IDs and expected version")
@@ -774,6 +804,25 @@ class SQLiteDeviceRepository:
                 or not isinstance(results, dict)):
             raise DatabaseError("INVALID_INSPECTION", "Invalid photo, page or value payload")
         payload = {"photos": list(photos), "record_pages": list(record_pages), "results": results}
+        if "review_fields" in results:
+            fields, outputs = results["review_fields"], results.get("values")
+            if not isinstance(fields, list) or not isinstance(outputs, list):
+                raise DatabaseError("INVALID_SAMPLE_LINK", "Supply review fields and ordered export values")
+            identities, positions = set(), set()
+            for item in fields:
+                try:
+                    identity = (item["photo"], item["screen"], item["field"])
+                    pos = item["value_index"]
+                    valid = (identity[0] in photos and all(_nonblank(v) for v in identity)
+                             and identity not in identities and pos not in positions
+                             and _valid_sqlite_int(pos, lo=0) and pos < len(outputs)
+                             and outputs[pos] == item["metadata"]["output_value"])
+                except (TypeError, KeyError):
+                    valid = False
+                if not valid:
+                    raise DatabaseError("INVALID_SAMPLE_LINK", "Review field must identify its own photo and export value")
+                identities.add(identity)
+                positions.add(pos)
         def fingerprint_for(owner_id):
             encoded = json.dumps([owner_id, expected_version, state, exam_date, payload], allow_nan=False,
                                  ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
@@ -790,7 +839,11 @@ class SQLiteDeviceRepository:
                                           (equipment_id, equipment_id))
                 if not any(fingerprint_for(row[0]) == replay["request_hash"] for row in owners):
                     raise DatabaseError("REQUEST_CONFLICT", "Request key reused with different contents")
-                return self.inspection_version(visit_id, replay["version"])
+                saved = self.inspection_version(visit_id, replay["version"])
+                if self.ocr_collection_enabled():
+                    for sample in _sample_inputs:
+                        self._store_confirmed_field(saved, *sample)
+                return saved
             self._db.execute("INSERT OR IGNORE INTO field_inspections VALUES(?,?)", (visit_id, equipment_id))
             stored = self._db.execute("SELECT equipment_id FROM field_inspections WHERE visit_id=?", (visit_id,)).fetchone()
             latest = self._db.execute("SELECT version,state FROM field_latest_versions WHERE visit_id=?", (visit_id,)).fetchone()
@@ -827,7 +880,11 @@ class SQLiteDeviceRepository:
             version = expected_version + 1
             self._db.execute("INSERT INTO field_inspection_versions VALUES(?,?,?,?,?,?,?)",
                              (visit_id, version, state, exam_date, _json(payload), request_key, fingerprint))
-            return self.inspection_version(visit_id, version)
+            saved = self.inspection_version(visit_id, version)
+            if self.ocr_collection_enabled():
+                for sample in _sample_inputs:
+                    self._store_confirmed_field(saved, *sample)
+            return saved
 
     @_db_operation
     def equipment_inspections(self, equipment_id: int) -> list[dict]:

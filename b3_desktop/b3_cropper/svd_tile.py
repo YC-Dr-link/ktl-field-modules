@@ -22,6 +22,15 @@ def png_size(data: bytes) -> tuple[int, int]:
         return image.size
 
 
+def verify_panel_field(panel_png: bytes, field_box, field_png: bytes) -> None:
+    """Require the generic reader's full-resolution field pixels to belong to this panel rectangle."""
+    with Image.open(BytesIO(panel_png)) as panel, Image.open(BytesIO(field_png)) as field:
+        expected = panel.crop(tuple(field_box)).convert("RGBA")
+        actual = field.convert("RGBA")
+        if expected.size != actual.size or expected.tobytes() != actual.tobytes():
+            raise ValueError("Field pixels do not match the panel rectangle")
+
+
 # Index by ink strength; numeric maxima must be taken before palette lookup.
 INK_PALETTE_BGR = np.array([(255, 255, 255), (20, 115, 255), (210, 35, 185), (65, 25, 15)], dtype=np.uint8)
 # The diameter of a +/-1 LSB RGB noise cube bounds its projection onto any unit PC.

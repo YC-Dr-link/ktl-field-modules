@@ -5,8 +5,10 @@ from io import BytesIO
 import pytest
 from PIL import Image
 
-from b3_controller.review_samples import collect_review_sample, export_review_samples
-from b3_cropper.svd_tile import png_size
+from b3_controller.review_samples import (collect_review_sample, collect_b3_chunk, export_review_samples,
+                                           prepare_review_field, save_reviewed_inspection)
+from b3_cropper.svd_tile import png_size, verify_panel_field
+from b3_exporter.writer import format_value
 from b3_device_db.repository import DatabaseError, SQLiteDeviceRepository
 
 
@@ -16,60 +18,105 @@ def png(size):
     return out.getvalue()
 
 
+def field(**overrides):
+    return dict(dict(value_index=0, photo="p", screen="lcd", field="key", reader_version="test-1",
+                     source_size=(100,80), panel_box=(1,1,81,61), field_box=(4,2,44,18),
+                     panel_png=png((80,60)), field_png=png((40,16)), ocr_text=".128", confirmed_text=".125",
+                     output_value="125", review_source="human_edited", position_reliable=True,
+                     png_size=png_size, convert="x1000", format_value=format_value,
+                     verify_panel_field=verify_panel_field), **overrides)
+
+
 def test_optional_local_sample_roundtrip(tmp_path):
     path = tmp_path / "synthetic.db"
     with SQLiteDeviceRepository(path) as repo:
-        owner = repo.create_equipment("TEST")["equipment_id"]
-        visit = dict(equipment_id=owner, visit_id="one", expected_version=0, request_key="first",
-                     state="confirmed", exam_date="2025-01-01", photos=["p"], record_pages=[], results={"key": "125"})
-        repo.save_inspection(**visit)
-        args = dict(visit_id="one", version=1, photo="p", screen="lcd", field="key", reader_version="test-1",
-                    source_size=(100, 80), panel_box=(1, 1, 81, 61), field_box=(4, 2, 44, 18),
-                    panel_png=png((80, 60)), field_png=png((40, 16)), ocr_text=".128", confirmed_text=".125",
-                    output_value="125", review_source="human_edited", position_reliable=True, png_size=png_size)
-        assert collect_review_sample(repo, **args) is None
+        eid = repo.create_equipment("TEST")["equipment_id"]
+        visit = dict(equipment_id=eid, visit_id="one", expected_version=0, request_key="first",
+                     state="confirmed", exam_date="2025-01-01", photos=["p"], record_pages=[],
+                     results={"photo_first":"p", "values":["125"]})
+        a = field()
+        save_reviewed_inspection(repo, inspection=visit, samples=[a])
+        assert not repo.review_samples("one",1)
+        assert collect_review_sample(repo, visit_id="one", version=1, **a) is None
         repo.set_ocr_collection(True)
-        for changes in ({"review_source": "ai_auto"}, {"field_box": None}, {"position_reliable": False}):
-            assert collect_review_sample(repo, **dict(args, **changes)) is None
-        assert not repo.review_samples("one", 1)
-        first = collect_review_sample(repo, **args)
-        assert collect_review_sample(repo, **args) == first
-        with pytest.raises(DatabaseError, match="corrections"):
-            collect_review_sample(repo, **dict(args, confirmed_text=".124"))
-        repo.save_inspection(**dict(visit, request_key="second", expected_version=1, results={"key": "124"}))
-        second = collect_review_sample(repo, **dict(args, version=2, confirmed_text=".124", output_value="124"))
+        visit.update(expected_version=1, request_key="second")
+        for changes in ({"review_source":"ai_auto"}, {"field_box":None}, {"position_reliable":False}):
+            assert prepare_review_field(**dict(a,**changes)) is None
+        save_reviewed_inspection(repo, inspection=visit, samples=[a])
+        first = collect_review_sample(repo,visit_id="one",version=2,**a)
+        assert save_reviewed_inspection(repo,inspection=visit,samples=[a])["version"]==2
+        with pytest.raises(ValueError, match="conversion"):
+            collect_review_sample(repo,visit_id="one",version=2,**dict(a,confirmed_text=".124"))
+        with pytest.raises(DatabaseError, match="confirmed revision"):
+            collect_review_sample(repo,visit_id="one",version=2,**dict(a,panel_png=png((79,60))))
+        wrong = BytesIO()
+        Image.new("RGB",(40,16),"black").save(wrong,format="PNG")
+        with pytest.raises(ValueError, match="Field pixels"):
+            collect_review_sample(repo,visit_id="one",version=2,**dict(a,field_png=wrong.getvalue()))
+        revised = dict(a,confirmed_text=".124",output_value="124")
+        visit.update(expected_version=2,request_key="third",results={"photo_first":"p","values":["124"]})
+        save_reviewed_inspection(repo,inspection=visit,samples=[revised])
+        second = collect_review_sample(repo,visit_id="one",version=3,**revised)
         assert second != first
     with SQLiteDeviceRepository(path) as repo:
         repo.set_ocr_collection(False)
         assert repo.review_sample(first)["metadata"]["confirmed_text"] == ".125"
-        archive = export_review_samples(repo, [second, second], tmp_path / "selected.zip")
+        archive = export_review_samples(repo,[second,second],tmp_path/"selected.zip")
         with zipfile.ZipFile(archive) as file:
             item, = json.loads(file.read("manifest.json"))["samples"]
             assert item["metadata"]["output_value"] == "124"
-            assert file.read(item["panel_path"]) == args["panel_png"]
-            assert file.read(item["field_path"]) == args["field_png"]
+            assert file.read(item["panel_path"]) == a["panel_png"]
+            assert file.read(item["field_path"]) == a["field_png"]
         original = archive.read_bytes()
         with pytest.raises(DatabaseError):
-            export_review_samples(repo, [first, 999], archive)
-        assert archive.read_bytes() == original and not list(tmp_path.glob("*.tmp"))
+            export_review_samples(repo,[first,999],archive)
+        assert archive.read_bytes()==original and not list(tmp_path.glob("*.tmp"))
 
 
-def test_b3_confirmed_field_adapter(tmp_path):
-    from test_lcd_db import CHUNK, SERIAL, finalize
-    from b3_controller.review_samples import collect_b3_chunk
+def test_b3_correction_uses_version_text_not_old_chunk_label(tmp_path):
+    from test_lcd_db import CHUNK,SERIAL,finalize
 
-    with SQLiteDeviceRepository(tmp_path / "db") as repo:
+    path=tmp_path/"synthetic.db"
+    with SQLiteDeviceRepository(path) as repo:
         exam_id, _, _ = finalize(repo)
         device, = repo.search_equipment(SERIAL)
-        repo.save_inspection(device["equipment_id"], "visit", expected_version=0, request_key="save",
-                             state="confirmed", exam_date="2024-02-29", photos=[CHUNK.source_sha256],
-                             record_pages=[], results={"b3_exam_log_id": exam_id})
         repo.set_ocr_collection(True)
         chunk, = repo.list_exam_chunks_metadata(exam_id)
-        sid = collect_b3_chunk(repo, exam_log_id=exam_id, chunk_id=chunk["id"], visit_id="visit", version=1,
-                               screen="synthetic", reader_version="r1", source_size=(100,100),
-                               panel_box=(2,3,12,18), field_box=(0,0,1,10), panel_png=png((10,15)),
-                               output_value="3", position_reliable=True, png_size=png_size)
-        stored = repo.review_sample(sid)
-        assert stored["field_png"] == CHUNK.chunk_png_bytes
-        assert stored["metadata"]["confirmed_text"] == CHUNK.final_value
+        args=field(photo=CHUNK.source_sha256,screen="synthetic",field=CHUNK.field_key,
+                   b3_chunk_id=chunk["id"],source_size=(100,100),panel_box=(2,3,12,18),field_box=(0,0,1,10),
+                   panel_png=png((10,15)),field_png=repo.get_chunk_png(chunk["id"]),ocr_text=CHUNK.ai_raw_value,
+                   confirmed_text="3",output_value="3",convert="number")
+        visit=dict(equipment_id=device["equipment_id"],visit_id="v",state="confirmed",exam_date="2024-02-29",
+                   photos=[CHUNK.source_sha256],record_pages=[],expected_version=0,request_key="one",
+                   results={"b3_exam_log_id":exam_id,"photo_first":"synthetic.png","values":["3"]})
+        save_reviewed_inspection(repo,inspection=visit,samples=[args])
+        corrected=dict(args,confirmed_text="4",output_value="4")
+        visit.update(expected_version=1,request_key="two",results={"photo_first":"synthetic.png","values":["4"]})
+        save_reviewed_inspection(repo,inspection=visit,samples=[corrected])
+        replay=dict(exam_log_id=exam_id,chunk_id=chunk["id"],visit_id="v",version=2,
+                    panel_png=args["panel_png"],png_size=png_size,format_value=format_value)
+        with pytest.raises(ValueError,match="differs"):
+            collect_b3_chunk(repo,**replay,confirmed_text="3")
+        sid=collect_b3_chunk(repo,**replay,output_value="4")
+        assert repo._db.execute("SELECT length(png),chunk_ref FROM field_ocr_images WHERE chunk_ref IS NOT NULL").fetchone()[:] == (0,chunk["id"])
+    with SQLiteDeviceRepository(path) as repo:
+        assert repo.review_samples("v",1)[0]["metadata"]["confirmed_text"]=="3"
+        row=repo.review_sample(sid)
+        assert row["revision_verified"] and row["field_png"]==CHUNK.chunk_png_bytes
+        assert row["metadata"]["confirmed_text"]==row["metadata"]["output_value"]=="4"
+        with zipfile.ZipFile(export_review_samples(repo,[sid],tmp_path/"revised.zip")) as f:
+            sample,=json.loads(f.read("manifest.json"))["samples"]
+            assert sample["version"]==2 and sample["metadata"]["confirmed_text"]=="4"
+
+
+def test_atomic_confirmation_rejects_unrelated_crop_and_rolls_back_first_sample(tmp_path):
+    with SQLiteDeviceRepository(tmp_path/"db") as repo:
+        eid=repo.create_equipment("TEST")["equipment_id"]
+        repo.set_ocr_collection(True)
+        visit=dict(equipment_id=eid,visit_id="v",state="confirmed",exam_date="2025-01-01",photos=["p"],
+                   record_pages=[],expected_version=0,request_key="create",results={"values":["125","125"]})
+        with pytest.raises(DatabaseError,match="B3 field"):
+            save_reviewed_inspection(repo,inspection=visit,samples=[field(),field(value_index=1,field="other",b3_chunk_id=99)])
+        assert repo.equipment_inspections(eid)==[]
+        assert repo._db.execute("SELECT count(*) FROM field_ocr_images").fetchone()[0]==0
+        assert not repo.review_samples("v",1)

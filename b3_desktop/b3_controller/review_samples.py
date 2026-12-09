@@ -1,5 +1,6 @@
 """Local-only adapters shared by the desktop reader and B3 LCD sessions."""
 
+import hashlib
 import json
 import zipfile
 from pathlib import Path
@@ -16,11 +17,12 @@ def _box(box, bounds=None):
     return list(box)
 
 
-def collect_review_sample(repo, *, visit_id, version, photo, screen, field, reader_version,
-                          source_size, panel_box, field_box, panel_png, field_png, ocr_text,
-                          confirmed_text, output_value, review_source, position_reliable, png_size):
-    """Return stable sample ID, or None when disabled/ineligible. Boxes are half-open pixel LTRB."""
-    if not repo.ocr_collection_enabled() or review_source not in ("human_approved", "human_edited"):
+def prepare_review_field(*, value_index, photo, screen, field, reader_version, source_size,
+                         panel_box, field_box, panel_png, field_png, ocr_text, confirmed_text,
+                         output_value, review_source, position_reliable, png_size, convert, format_value,
+                         b3_chunk_id=None, verify_panel_field=None):
+    """Bind the exact images, coordinate system and reviewed texts at the moment of confirmation."""
+    if review_source not in ("human_approved", "human_edited"):
         return None
     if position_reliable is not True or not _box(panel_box) or not _box(field_box):
         return None
@@ -31,17 +33,49 @@ def collect_review_sample(repo, *, visit_id, version, photo, screen, field, read
         raise ValueError("Missing sample identity, reader version or human text")
     if not isinstance(ocr_text, str) or not isinstance(output_value, str):
         raise ValueError("Keep OCR text and converted output as separate strings")
+    if convert not in ("number", "x1000") or format_value(confirmed_text, convert) != output_value:
+        raise ValueError("Output value does not match the reviewed screen text and conversion")
     if not _box(panel_box, source_size) or not _box(field_box, png_size(panel_png)):
         return None
     crop_size = png_size(field_png)
+    if b3_chunk_id is None:
+        if verify_panel_field is None:
+            raise ValueError("Validate the generic reader's field against its source panel")
+        verify_panel_field(panel_png, field_box, field_png)
     metadata = dict(reader_version=reader_version, source_size=list(source_size), panel_box=list(panel_box),
                     field_box=list(field_box), field_size=list(crop_size), ocr_text=ocr_text,
-                    confirmed_text=confirmed_text, output_value=output_value, review_source=review_source)
-    return repo._store_review_sample(visit_id, version, photo, screen, field, panel_png, field_png, metadata)
+                    confirmed_text=confirmed_text, output_value=output_value, review_source=review_source,
+                    convert=convert)
+    return dict(photo=photo, screen=screen, field=field, value_index=value_index, metadata=metadata,
+                panel_sha=hashlib.sha256(panel_png).hexdigest(), field_sha=hashlib.sha256(field_png).hexdigest(),
+                position_reliable=True, b3_chunk_id=b3_chunk_id)
 
 
-def collect_b3_chunk(repo, *, exam_log_id, chunk_id, visit_id, version, **evidence):
-    """Reuse a confirmed B3 chunk and provenance. Caller supplies the corresponding panel and coordinate frame."""
+def save_reviewed_inspection(repo, *, inspection, samples):
+    """Commit the revision and all eligible images together; supply a replayable sequence of samples."""
+    if not repo.ocr_collection_enabled():
+        return repo.save_inspection(**inspection)
+    inputs = []
+    for args in samples:
+        field = prepare_review_field(**args)
+        if field is not None:
+            inputs.append((field, args["panel_png"], args["field_png"]))
+    results = {**inspection["results"], "review_fields": [field for field, _, _ in inputs]}
+    return repo.save_inspection(**{**inspection, "results": results}, _sample_inputs=inputs)
+
+
+def collect_review_sample(repo, *, visit_id, version, **args):
+    """Replay capture for a revision whose immutable evidence descriptor already exists."""
+    if not repo.ocr_collection_enabled():
+        return None
+    field = prepare_review_field(**args)
+    if field is None:
+        return None
+    return repo._store_review_sample(visit_id, version, field, args["panel_png"], args["field_png"])
+
+
+def collect_b3_chunk(repo, *, exam_log_id, chunk_id, visit_id, version, panel_png, png_size, format_value, **compare):
+    """Replay B3 evidence using texts from this revision, even when an old B3 chunk supplies its pixels."""
     if not repo.ocr_collection_enabled():
         return None
     visit = repo.inspection_version(visit_id, version)
@@ -53,10 +87,23 @@ def collect_b3_chunk(repo, *, exam_log_id, chunk_id, visit_id, version, **eviden
     chunk = next((c for c in repo.list_exam_chunks_metadata(exam_log_id) if c["id"] == chunk_id), None)
     if chunk is None:
         raise ValueError("Chunk does not belong to the supplied B3 inspection")
-    return collect_review_sample(
-        repo, visit_id=visit_id, version=version, photo=chunk["source_sha256"], field=chunk["field_key"],
-        field_png=repo.get_chunk_png(chunk_id), ocr_text=chunk["ai_raw_value"] or "",
-        confirmed_text=chunk["final_value"] or "", review_source=chunk["review_source"], **evidence)
+    matches = [d for d in visit["snapshot"]["results"].get("review_fields", [])
+               if d.get("b3_chunk_id") == chunk_id]
+    if len(matches) != 1:
+        raise ValueError("This version lacks unambiguous confirmed evidence for the B3 chunk")
+    d, = matches
+    meta = dict(d["metadata"])
+    meta.pop("field_size")
+    expected = dict(**meta, value_index=d["value_index"], photo=chunk["source_sha256"], screen=d["screen"],
+                    field=chunk["field_key"], position_reliable=d["position_reliable"], b3_chunk_id=chunk_id)
+    for name, value in compare.items():
+        if isinstance(value, tuple):
+            value = list(value)
+        if name not in expected or expected[name] != value:
+            raise ValueError("Supplied evidence differs from the confirmed revision")
+    return collect_review_sample(repo, visit_id=visit_id, version=version, panel_png=panel_png,
+                                 field_png=repo.get_chunk_png(chunk_id), png_size=png_size, format_value=format_value,
+                                 **expected)
 
 
 def export_review_samples(repo, sample_ids, out_path):
@@ -75,6 +122,8 @@ def export_review_samples(repo, sample_ids, out_path):
         with zipfile.ZipFile(staged, "w", zipfile.ZIP_DEFLATED) as archive:
             for sample_id in ids:
                 row = repo.review_sample(sample_id)
+                if not row["revision_verified"]:
+                    raise ValueError("Reconfirm this legacy sample before exporting human training data")
                 for role in ("panel", "field"):
                     image = row.pop(role + "_png")
                     name = "images/" + row[role + "_sha"] + ".png"
