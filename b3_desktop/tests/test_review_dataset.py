@@ -243,6 +243,10 @@ def test_b3_opt_in_first_corrected_sample_requires_its_actual_review(tmp_path):
         ctl.save_reviewed_inspection(inspection=visit, samples=[a])
         ctl.set_ocr_collection(True)
         assert ctl.save_reviewed_inspection(inspection=visit, samples=[a])["version"] == 1
+        assert ctl.save_reviewed_inspection(inspection=visit, samples=[])["version"] == 1
+        with pytest.raises(DatabaseError) as conflict:
+            ctl.save_reviewed_inspection(inspection=dict(visit, exam_date="2024-03-15"), samples=[])
+        assert conflict.value.code == "REQUEST_CONFLICT"
         assert ctl.review_samples("v",1) == []
         correction = dict(visit, expected_version=1, request_key="correct", results={"values":["4"]})
         corrected = dict(a, confirmed_text="4")
